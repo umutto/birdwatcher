@@ -56,10 +56,7 @@ func (c *Consumer) Start(ctx context.Context) error {
 	cons, err := c.js.CreateOrUpdateConsumer(
 		ctx,
 		nats.DefaultStreamName,
-		jetstream.ConsumerConfig{
-			Durable:        defaultConsumerName,
-			FilterSubjects: filterSubjects,
-		},
+		nats.DefaultConsumerConfig(defaultConsumerName, filterSubjects),
 	)
 	if err != nil {
 		return fmt.Errorf("create or update consumer: %w", err)
@@ -69,10 +66,11 @@ func (c *Consumer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("consume: %w", err)
 	}
-	defer cc.Stop()
 
 	<-ctx.Done()
 	c.log.InfoContext(ctx, "shutting down jetstream consumer", slog.String("consumer", defaultConsumerName))
+	cc.Stop()
+	<-cc.Closed()
 
 	return nil
 }
@@ -121,7 +119,7 @@ func (c *Consumer) handlePageScraped(ctx context.Context, msg jetstream.Msg) err
 			ID:    crawlID,
 			Title: &evt.Title,
 		}); err != nil {
-			_ = msg.Nak()
+			_ = nats.NakWithBackoff(msg)
 			return fmt.Errorf("update crawl title: %w", err)
 		}
 	}
@@ -131,7 +129,7 @@ func (c *Consumer) handlePageScraped(ctx context.Context, msg jetstream.Msg) err
 		PagesCrawledCount:  1,
 		ImagesScannedCount: int32(len(evt.ImageUrls)),
 	}); err != nil {
-		_ = msg.Nak()
+		_ = nats.NakWithBackoff(msg)
 		return fmt.Errorf("increment crawl progress: %w", err)
 	}
 
@@ -171,7 +169,7 @@ func (c *Consumer) handleSightingText(ctx context.Context, msg jetstream.Msg) er
 		ImageUrl:           nil,
 		Metadata:           metadata,
 	}); err != nil {
-		_ = msg.Nak()
+		_ = nats.NakWithBackoff(msg)
 		return fmt.Errorf("create sighting: %w", err)
 	}
 
@@ -205,7 +203,7 @@ func (c *Consumer) handleSightingImage(ctx context.Context, msg jetstream.Msg) e
 		ImageUrl:           &evt.ImageUrl,
 		Metadata:           json.RawMessage(`{}`),
 	}); err != nil {
-		_ = msg.Nak()
+		_ = nats.NakWithBackoff(msg)
 		return fmt.Errorf("create sighting: %w", err)
 	}
 
@@ -246,7 +244,7 @@ func (c *Consumer) handleJobCompleted(ctx context.Context, msg jetstream.Msg) er
 		State: state,
 		ID:    crawlID,
 	}); err != nil {
-		_ = msg.Nak()
+		_ = nats.NakWithBackoff(msg)
 		return fmt.Errorf("update crawl state: %w", err)
 	}
 

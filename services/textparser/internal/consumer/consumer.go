@@ -64,10 +64,7 @@ func (c *Consumer) Start(ctx context.Context) error {
 	cons, err := c.js.CreateOrUpdateConsumer(
 		ctx,
 		nats.DefaultStreamName,
-		jetstream.ConsumerConfig{
-			Durable:        defaultConsumerName,
-			FilterSubjects: filterSubjects,
-		},
+		nats.DefaultConsumerConfig(defaultConsumerName, filterSubjects),
 	)
 	if err != nil {
 		return fmt.Errorf("create or update consumer: %w", err)
@@ -77,10 +74,11 @@ func (c *Consumer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("consume: %w", err)
 	}
-	defer cc.Stop()
 
 	<-ctx.Done()
 	c.log.InfoContext(ctx, "shutting down jetstream consumer", slog.String("consumer", defaultConsumerName))
+	cc.Stop()
+	<-cc.Closed()
 
 	return nil
 }
@@ -123,7 +121,7 @@ func (c *Consumer) handlePageScraped(ctx context.Context, msg jetstream.Msg) err
 			sighting.Snippet,
 			sighting.MatchedText,
 		); err != nil {
-			_ = msg.Nak()
+			_ = nats.NakWithBackoff(msg)
 			return fmt.Errorf("publish: %w", err)
 		}
 	}

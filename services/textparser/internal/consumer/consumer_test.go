@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -66,11 +67,14 @@ type mockMsg struct {
 	termed  bool
 }
 
-func (m *mockMsg) Subject() string { return m.subject }
-func (m *mockMsg) Data() []byte    { return m.data }
-func (m *mockMsg) Ack() error      { m.acked = true; return nil }
-func (m *mockMsg) Nak() error      { m.naked = true; return nil }
-func (m *mockMsg) Term() error     { m.termed = true; return nil }
+func (m *mockMsg) Subject() string                  { return m.subject }
+func (m *mockMsg) Data() []byte                     { return m.data }
+func (m *mockMsg) Ack() error                       { m.acked = true; return nil }
+func (m *mockMsg) NakWithDelay(time.Duration) error { m.naked = true; return nil }
+func (m *mockMsg) Term() error                      { m.termed = true; return nil }
+func (m *mockMsg) Metadata() (*jetstream.MsgMetadata, error) {
+	return &jetstream.MsgMetadata{NumDelivered: 1}, nil
+}
 
 func TestConsumer_HandleMessage(t *testing.T) {
 	t.Parallel()

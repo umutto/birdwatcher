@@ -2,6 +2,7 @@
 package nats
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -24,9 +25,7 @@ func Connect(ctx context.Context, cfg Config, log *slog.Logger) (*Client, error)
 		return nil, fmt.Errorf("nats: context canceled: %w", err)
 	}
 
-	if cfg.URL == "" {
-		cfg.URL = nats.DefaultURL
-	}
+	cfg.URL = cmp.Or(cfg.URL, nats.DefaultURL)
 
 	opts := []nats.Option{
 		nats.MaxReconnects(cfg.MaxReconnects),
