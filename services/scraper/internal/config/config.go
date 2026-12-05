@@ -14,9 +14,10 @@ type NATSConfig struct {
 	URL string
 }
 
-// ScrapeConfig holds timeout and size limits for outbound HTTP fetches.
+// ScrapeConfig holds concurrency, timeout, and size limits for outbound HTTP fetches.
 type ScrapeConfig struct {
 	Timeout      time.Duration
+	Workers      int32
 	MaxBodyBytes int32
 }
 
@@ -36,6 +37,9 @@ func Load() (*Config, error) {
 	timeout, err := env.Duration("HTTP_TIMEOUT", 10*time.Second)
 	errs = append(errs, err)
 
+	workers, err := env.Int32("SCRAPE_WORKERS", 8)
+	errs = append(errs, err)
+
 	maxBodyBytes, err := env.Int32("HTTP_MAX_BODY_BYTES", 5242880)
 	errs = append(errs, err)
 
@@ -50,6 +54,7 @@ func Load() (*Config, error) {
 		},
 		Scrape: ScrapeConfig{
 			Timeout:      timeout,
+			Workers:      workers,
 			MaxBodyBytes: maxBodyBytes,
 		},
 	}
@@ -67,6 +72,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Scrape.Timeout <= 0 {
 		return errors.New("timeout must be greater than 0")
+	}
+	if c.Scrape.Workers <= 0 {
+		return errors.New("workers must be greater than 0")
 	}
 	if c.Scrape.MaxBodyBytes <= 0 {
 		return errors.New("max body bytes must be greater than 0")

@@ -65,7 +65,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 
 	fetch := fetcher.New(cfg.Scrape)
 	pub := publisher.New(nc)
-	cons := consumer.New(log, fetch, pub, nc.JS)
+	cons := consumer.New(log, fetch, pub, nc.JS, int(cfg.Scrape.Workers))
 
 	if err := cons.Start(ctx); err != nil {
 		return fmt.Errorf("start consumer: %w", err)

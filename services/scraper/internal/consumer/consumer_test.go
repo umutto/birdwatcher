@@ -258,7 +258,7 @@ func TestConsumer_HandleMessage(t *testing.T) {
 				discoveredErr: tt.discoveredErr,
 				failedErr:     tt.failedErr,
 			}
-			c := consumer.New(slog.New(slog.DiscardHandler), f, pub, nil)
+			c := consumer.New(slog.New(slog.DiscardHandler), f, pub, nil, 8)
 
 			msg := &mockMsg{subject: tt.subject, data: tt.data, numDelivered: tt.numDelivered, metaErr: tt.metaErr}
 			c.HandleMessage(context.Background(), msg)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"uuid"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -44,22 +45,29 @@ type Consumer struct {
 	fetcher   PageFetcher
 	publisher EventPublisher
 	js        jetstream.JetStream
+	workers   int
 }
 
-// New creates a new JetStream event consumer.
-func New(log *slog.Logger, fetcher PageFetcher, publisher EventPublisher, js jetstream.JetStream) *Consumer {
+// New creates a JetStream event consumer with the given worker concurrency.
+func New(log *slog.Logger, fetcher PageFetcher, publisher EventPublisher, js jetstream.JetStream, workers int) *Consumer {
 	return &Consumer{
 		log:       log,
 		fetcher:   fetcher,
 		publisher: publisher,
 		js:        js,
+		workers:   max(workers, 1),
 	}
 }
 
 // Start provisions the durable JetStream consumer, begins processing pipeline events,
 // and blocks until the context is canceled.
 func (c *Consumer) Start(ctx context.Context) error {
-	c.log.InfoContext(ctx, "starting jetstream consumer", slog.String("consumer", defaultConsumerName))
+	c.log.InfoContext(
+		ctx,
+		"starting jetstream consumer",
+		slog.String("consumer", defaultConsumerName),
+		slog.Int("workers", c.workers),
+	)
 	cons, err := c.js.CreateOrUpdateConsumer(
 		ctx,
 		nats.DefaultStreamName,
@@ -69,7 +77,21 @@ func (c *Consumer) Start(ctx context.Context) error {
 		return fmt.Errorf("create or update consumer: %w", err)
 	}
 
-	cc, err := cons.Consume(func(msg jetstream.Msg) { c.handleMessage(ctx, msg) })
+	sem := make(chan struct{}, c.workers)
+	var wg sync.WaitGroup
+
+	cc, err := cons.Consume(func(msg jetstream.Msg) {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+
+		wg.Go(func() {
+			defer func() { <-sem }()
+			c.handleMessage(ctx, msg)
+		})
+	})
 	if err != nil {
 		return fmt.Errorf("consume: %w", err)
 	}
@@ -78,6 +100,7 @@ func (c *Consumer) Start(ctx context.Context) error {
 	c.log.InfoContext(ctx, "shutting down jetstream consumer", slog.String("consumer", defaultConsumerName))
 	cc.Stop()
 	<-cc.Closed()
+	wg.Wait()
 
 	return nil
 }

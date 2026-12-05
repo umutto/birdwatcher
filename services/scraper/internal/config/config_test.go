@@ -35,6 +35,13 @@ func TestConfig_Validate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "zero worker count",
+			mutate: func(c *config.Config) {
+				c.Scrape.Workers = 0
+			},
+			wantErr: true,
+		},
+		{
 			name: "negative max body bytes",
 			mutate: func(c *config.Config) {
 				c.Scrape.MaxBodyBytes = -1
@@ -65,6 +72,7 @@ func validConfig() *config.Config {
 		},
 		Scrape: config.ScrapeConfig{
 			Timeout:      10 * time.Second,
+			Workers:      8,
 			MaxBodyBytes: 5242880,
 		},
 	}
