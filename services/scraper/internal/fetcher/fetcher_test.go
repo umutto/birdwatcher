@@ -2,6 +2,7 @@ package fetcher_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -53,26 +54,55 @@ func TestFetcher_Fetch(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects non-2xx status codes", func(t *testing.T) {
+	t.Run("classifies non-2xx status codes", func(t *testing.T) {
 		t.Parallel()
 
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "not found", http.StatusNotFound)
-		}))
-		defer server.Close()
+		tests := []struct {
+			name          string
+			statusCode    int
+			wantPermanent bool
+		}{
+			{name: "404 is permanent", statusCode: http.StatusNotFound, wantPermanent: true},
+			{name: "408 is transient", statusCode: http.StatusRequestTimeout, wantPermanent: false},
+			{name: "429 is transient", statusCode: http.StatusTooManyRequests, wantPermanent: false},
+			{name: "500 is transient", statusCode: http.StatusInternalServerError, wantPermanent: false},
+			{name: "503 is transient", statusCode: http.StatusServiceUnavailable, wantPermanent: false},
+		}
 
-		f := fetcher.New(config.ScrapeConfig{
-			Timeout:      2 * time.Second,
-			MaxBodyBytes: 1024,
-		})
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
 
-		_, err := f.Fetch(context.Background(), server.URL)
-		if err == nil {
-			t.Fatal("Fetch() expected error for 404 status, got nil")
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tt.statusCode)
+				}))
+				defer server.Close()
+
+				f := fetcher.New(config.ScrapeConfig{
+					Timeout:      2 * time.Second,
+					MaxBodyBytes: 1024,
+				})
+
+				_, err := f.Fetch(context.Background(), server.URL)
+				if err == nil {
+					t.Fatalf("Fetch() expected error for %d status, got nil", tt.statusCode)
+				}
+
+				statusErr, ok := errors.AsType[*fetcher.StatusError](err)
+				if !ok {
+					t.Fatalf("Fetch() error = %T, want *fetcher.StatusError", err)
+				}
+				if statusErr.StatusCode != tt.statusCode {
+					t.Errorf("StatusCode = %d, want %d", statusErr.StatusCode, tt.statusCode)
+				}
+				if got := errors.Is(err, fetcher.ErrPermanent); got != tt.wantPermanent {
+					t.Errorf("errors.Is(ErrPermanent) = %v, want %v", got, tt.wantPermanent)
+				}
+			})
 		}
 	})
 
-	t.Run("rejects unsupported content type", func(t *testing.T) {
+	t.Run("rejects unsupported content type as permanent", func(t *testing.T) {
 		t.Parallel()
 
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -88,8 +118,22 @@ func TestFetcher_Fetch(t *testing.T) {
 		})
 
 		_, err := f.Fetch(context.Background(), server.URL)
-		if err == nil {
-			t.Fatal("Fetch() expected error for application/pdf, got nil")
+		if !errors.Is(err, fetcher.ErrPermanent) {
+			t.Fatalf("Fetch() error = %v, want wrapping ErrPermanent", err)
+		}
+	})
+
+	t.Run("marks invalid request url as permanent", func(t *testing.T) {
+		t.Parallel()
+
+		f := fetcher.New(config.ScrapeConfig{
+			Timeout:      2 * time.Second,
+			MaxBodyBytes: 1024,
+		})
+
+		_, err := f.Fetch(context.Background(), "://invalid-url")
+		if !errors.Is(err, fetcher.ErrPermanent) {
+			t.Fatalf("Fetch() error = %v, want wrapping ErrPermanent", err)
 		}
 	})
 

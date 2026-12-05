@@ -4,6 +4,7 @@ package consumer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"uuid"
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	birdwatcherv1 "github.com/umutto/birdwatcher/gen/go/birdwatcher/v1"
+	"github.com/umutto/birdwatcher/services/scraper/internal/fetcher"
 	"github.com/umutto/birdwatcher/services/scraper/internal/parser"
 	"github.com/umutto/birdwatcher/shared/nats"
 )
@@ -29,10 +31,11 @@ type PageFetcher interface {
 	Fetch(ctx context.Context, targetURL string) ([]byte, error)
 }
 
-// EventPublisher dispatches scraped page content and discovered links to JetStream.
+// EventPublisher dispatches scraped page content, discovered links, and fetch failures to JetStream.
 type EventPublisher interface {
 	PublishURLDiscovered(ctx context.Context, jobID, parentURL string, depth int32, newURLs []string) error
 	PublishPageScraped(ctx context.Context, jobID, pageURL, title, bodyText string, imageURLs []string) error
+	PublishPageFetchFailed(ctx context.Context, jobID, pageURL string, depth, statusCode int32, reason string) error
 }
 
 // Consumer processes PageFetchRequested events from NATS JetStream.
@@ -60,10 +63,7 @@ func (c *Consumer) Start(ctx context.Context) error {
 	cons, err := c.js.CreateOrUpdateConsumer(
 		ctx,
 		nats.DefaultStreamName,
-		jetstream.ConsumerConfig{
-			Durable:        defaultConsumerName,
-			FilterSubjects: filterSubjects,
-		},
+		nats.DefaultConsumerConfig(defaultConsumerName, filterSubjects),
 	)
 	if err != nil {
 		return fmt.Errorf("create or update consumer: %w", err)
@@ -73,10 +73,11 @@ func (c *Consumer) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("consume: %w", err)
 	}
-	defer cc.Stop()
 
 	<-ctx.Done()
 	c.log.InfoContext(ctx, "shutting down jetstream consumer", slog.String("consumer", defaultConsumerName))
+	cc.Stop()
+	<-cc.Closed()
 
 	return nil
 }
@@ -110,28 +111,74 @@ func (c *Consumer) handlePageFetchRequested(ctx context.Context, msg jetstream.M
 
 	body, err := c.fetcher.Fetch(ctx, evt.GetUrl())
 	if err != nil {
-		_ = msg.Nak()
-		return fmt.Errorf("fetch: %w", err)
+		return c.handleFetchError(ctx, msg, jobID.String(), evt.GetUrl(), evt.GetDepth(), err)
 	}
 
 	res, err := parser.Parse(evt.GetUrl(), bytes.NewReader(body))
 	if err != nil {
-		_ = msg.Term()
+		if pubErr := c.failFetch(ctx, msg, jobID.String(), evt.GetUrl(), evt.GetDepth(), 0, err.Error()); pubErr != nil {
+			return pubErr
+		}
 		return fmt.Errorf("parse: %w", err)
 	}
 
 	if err := c.publisher.PublishPageScraped(ctx, jobID.String(), evt.GetUrl(), res.Title, res.BodyText, res.ImageURLs); err != nil {
-		_ = msg.Nak()
+		_ = nats.NakWithBackoff(msg)
 		return fmt.Errorf("publish page scraped: %w", err)
 	}
 
 	if err := c.publisher.PublishURLDiscovered(ctx, jobID.String(), evt.GetUrl(), evt.GetDepth(), res.Links); err != nil {
-		_ = msg.Nak()
+		_ = nats.NakWithBackoff(msg)
 		return fmt.Errorf("publish url discovered: %w", err)
 	}
 
 	if err := msg.Ack(); err != nil {
 		return fmt.Errorf("ack: %w", err)
 	}
+	return nil
+}
+
+// handleFetchError retries transient fetch errors until the final delivery,
+// and notifies frontier via PageFetchFailed when giving up permanently.
+func (c *Consumer) handleFetchError(
+	ctx context.Context,
+	msg jetstream.Msg,
+	jobID, pageURL string,
+	depth int32,
+	fetchErr error,
+) error {
+	if !errors.Is(fetchErr, fetcher.ErrPermanent) {
+		meta, metaErr := msg.Metadata()
+		isFinalAttempt := metaErr == nil && meta != nil && meta.NumDelivered >= nats.DefaultMaxDeliver
+		if !isFinalAttempt {
+			_ = nats.NakWithBackoff(msg)
+			return fmt.Errorf("fetch: %w", fetchErr)
+		}
+	}
+
+	var statusCode int32
+	if statusErr, ok := errors.AsType[*fetcher.StatusError](fetchErr); ok {
+		statusCode = int32(statusErr.StatusCode)
+	}
+
+	if pubErr := c.failFetch(ctx, msg, jobID, pageURL, depth, statusCode, fetchErr.Error()); pubErr != nil {
+		return pubErr
+	}
+	return fmt.Errorf("fetch: %w", fetchErr)
+}
+
+// failFetch notifies frontier that a URL permanently failed, terminating the message on success.
+func (c *Consumer) failFetch(
+	ctx context.Context,
+	msg jetstream.Msg,
+	jobID, pageURL string,
+	depth, statusCode int32,
+	reason string,
+) error {
+	if err := c.publisher.PublishPageFetchFailed(ctx, jobID, pageURL, depth, statusCode, reason); err != nil {
+		_ = nats.NakWithBackoff(msg)
+		return fmt.Errorf("publish page fetch failed: %w", err)
+	}
+	_ = msg.Term()
 	return nil
 }

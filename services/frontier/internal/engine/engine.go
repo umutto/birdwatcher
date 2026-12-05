@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,9 @@ import (
 
 // ErrJobAlreadyExists indicates that a crawl job with the given ID is already registered.
 var ErrJobAlreadyExists = errors.New("job already exists")
+
+// ErrJobNotFound indicates that no active crawl job exists for the given ID.
+var ErrJobNotFound = errors.New("job not found")
 
 // defaultDispatchInterval is the polling frequency of the engine's background dispatch loop.
 const defaultDispatchInterval = 25 * time.Millisecond
@@ -39,7 +43,7 @@ type jobState struct {
 	maxDepth   int32
 	maxPages   int32
 	dispatched int32
-	inflight   int32
+	inflight   map[string]struct{}
 }
 
 // Engine coordinates crawl jobs, URL deduplication, and politeness scheduling.
@@ -89,6 +93,7 @@ func (e *Engine) StartJob(ctx context.Context, jobID, rootURL string, maxDepth, 
 		host:     parsed.Host,
 		maxDepth: maxDepth,
 		maxPages: maxPages,
+		inflight: make(map[string]struct{}),
 	}
 	e.mu.Unlock()
 
@@ -120,21 +125,22 @@ func (e *Engine) HandleDiscoveredURLs(
 	job, ok := e.jobs[jobID]
 	if !ok {
 		e.mu.Unlock()
-		return fmt.Errorf("job %q not found", jobID)
+		return fmt.Errorf("job %q: %w", jobID, ErrJobNotFound)
 	}
 
-	if job.inflight > 0 {
-		job.inflight--
+	_, active := job.inflight[parentURL]
+	if !active && len(job.inflight) > 0 {
+		e.mu.Unlock()
+		return nil
 	}
 
-	atLimit := job.dispatched >= job.maxPages || parentDepth+1 > job.maxDepth
+	atLimit := !active || job.dispatched >= job.maxPages || parentDepth+1 > job.maxDepth
+	host := job.host
 	e.mu.Unlock()
-
-	e.limiter.Release(job.host)
 
 	if !atLimit {
 		for _, raw := range discoveredURLs {
-			valid, err := validateDiscoveredURL(raw, job.host)
+			valid, err := validateDiscoveredURL(raw, host)
 			if err != nil {
 				e.log.DebugContext(
 					ctx,
@@ -162,33 +168,80 @@ func (e *Engine) HandleDiscoveredURLs(
 		}
 	}
 
-	e.mu.Lock()
-	isDone := job.inflight == 0 && (job.dispatched >= job.maxPages || !e.queue.HasJob(jobID))
-	dispatched := job.dispatched
-	if isDone {
-		delete(e.jobs, jobID)
-	}
-	e.mu.Unlock()
-
-	if isDone {
-		e.queue.RemoveByJob(jobID)
-		if err := e.visited.RemoveJob(ctx, jobID); err != nil {
-			e.log.WarnContext(ctx, "remove visited urls", slog.String("job_id", jobID), slog.Any("error", err))
-		}
-
-		if err := e.publisher.PublishJobCompleted(ctx, jobID, ""); err != nil {
-			return fmt.Errorf("publish job completed: %w", err)
-		}
-
-		e.log.InfoContext(
-			ctx,
-			"finished crawl job",
-			slog.String("job_id", jobID),
-			slog.Int("pages_dispatched", int(dispatched)),
-		)
+	dispatched, done := e.finishInflight(jobID, host, parentURL)
+	if !done {
 		return nil
 	}
 
+	if err := e.publisher.PublishJobCompleted(ctx, jobID, ""); err != nil {
+		return fmt.Errorf("publish job completed: %w", err)
+	}
+	e.cleanupJob(ctx, jobID)
+	e.log.InfoContext(
+		ctx,
+		"finished crawl job",
+		slog.String("job_id", jobID),
+		slog.String("status", "completed"),
+		slog.Int("pages_dispatched", int(dispatched)),
+	)
+	return nil
+}
+
+// HandlePageFetchFailed releases inflight capacity for a failed URL and completes or fails the job when no work remains.
+func (e *Engine) HandlePageFetchFailed(
+	ctx context.Context,
+	jobID,
+	failedURL string,
+	depth int32,
+	reason string,
+) error {
+	e.mu.Lock()
+	job, ok := e.jobs[jobID]
+	if !ok {
+		e.mu.Unlock()
+		return fmt.Errorf("job %q: %w", jobID, ErrJobNotFound)
+	}
+
+	if _, active := job.inflight[failedURL]; !active && len(job.inflight) > 0 {
+		e.mu.Unlock()
+		return nil
+	}
+
+	host := job.host
+	e.mu.Unlock()
+
+	e.log.WarnContext(
+		ctx,
+		"page fetch failed",
+		slog.String("job_id", jobID),
+		slog.String("url", failedURL),
+		slog.Int("depth", int(depth)),
+		slog.String("reason", reason),
+	)
+
+	dispatched, done := e.finishInflight(jobID, host, failedURL)
+	if !done {
+		return nil
+	}
+
+	errMsg := ""
+	status := "completed"
+	if depth == 0 {
+		errMsg = cmp.Or(reason, "root page fetch failed")
+		status = "failed"
+	}
+
+	if err := e.publisher.PublishJobCompleted(ctx, jobID, errMsg); err != nil {
+		return fmt.Errorf("publish job completed: %w", err)
+	}
+	e.cleanupJob(ctx, jobID)
+	e.log.InfoContext(
+		ctx,
+		"finished crawl job",
+		slog.String("job_id", jobID),
+		slog.String("status", status),
+		slog.Int("pages_dispatched", int(dispatched)),
+	)
 	return nil
 }
 
@@ -242,7 +295,8 @@ func (e *Engine) dispatchNext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	allowed, _ := e.limiter.Acquire(job.host)
+	host := job.host
+	allowed, _ := e.limiter.Acquire(host)
 	if !allowed {
 		e.queue.Push(item)
 		e.mu.Unlock()
@@ -250,19 +304,54 @@ func (e *Engine) dispatchNext(ctx context.Context) (bool, error) {
 	}
 
 	job.dispatched++
-	job.inflight++
+	job.inflight[item.URL] = struct{}{}
 	e.mu.Unlock()
 
 	if err := e.publisher.PublishFetch(ctx, item.JobID, item.URL, item.Depth); err != nil {
 		e.mu.Lock()
 		if j, ok := e.jobs[item.JobID]; ok {
 			j.dispatched--
-			j.inflight--
+			delete(j.inflight, item.URL)
+			e.queue.Push(item)
 		}
+		e.limiter.Release(host)
 		e.mu.Unlock()
-		e.limiter.Release(job.host)
 		return false, fmt.Errorf("publish fetch: %w", err)
 	}
 
 	return true, nil
+}
+
+// finishInflight removes targetURL from the job's inflight set, releases the host limiter
+// once per active URL, and drains queued items if no work remains.
+func (e *Engine) finishInflight(jobID, host, targetURL string) (int32, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	job, ok := e.jobs[jobID]
+	if !ok {
+		return 0, false
+	}
+	if _, active := job.inflight[targetURL]; active {
+		delete(job.inflight, targetURL)
+		e.limiter.Release(host)
+	}
+
+	isDone := len(job.inflight) == 0 && (job.dispatched >= job.maxPages || !e.queue.HasJob(jobID))
+	if !isDone {
+		return 0, false
+	}
+
+	e.queue.RemoveByJob(jobID)
+	return job.dispatched, true
+}
+
+// cleanupJob removes persisted visited state and deletes the finished job from memory.
+func (e *Engine) cleanupJob(ctx context.Context, jobID string) {
+	if err := e.visited.RemoveJob(ctx, jobID); err != nil {
+		e.log.WarnContext(ctx, "remove visited urls", slog.String("job_id", jobID), slog.Any("error", err))
+	}
+	e.mu.Lock()
+	delete(e.jobs, jobID)
+	e.mu.Unlock()
 }

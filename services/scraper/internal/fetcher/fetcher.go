@@ -4,6 +4,7 @@ package fetcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -13,6 +14,9 @@ import (
 )
 
 const userAgent = "Birdwatcher/1.0 (+https://github.com/umutto/birdwatcher)"
+
+// ErrPermanent indicates a fetch failure that will not succeed on retry.
+var ErrPermanent = errors.New("permanent fetch error")
 
 // Fetcher retrieves HTML pages over HTTP.
 type Fetcher struct {
@@ -33,7 +37,7 @@ func New(cfg config.ScrapeConfig) *Fetcher {
 func (f *Fetcher) Fetch(ctx context.Context, targetURL string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, fmt.Errorf("create request: %w: %w", ErrPermanent, err)
 	}
 
 	req.Header.Set("User-Agent", userAgent)
@@ -48,12 +52,12 @@ func (f *Fetcher) Fetch(ctx context.Context, targetURL string) ([]byte, error) {
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return nil, &StatusError{StatusCode: resp.StatusCode}
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if mediaType != "text/html" && mediaType != "application/xhtml+xml" {
-		return nil, fmt.Errorf("unsupported content type: %q", mediaType)
+		return nil, fmt.Errorf("unsupported content type %q: %w", mediaType, ErrPermanent)
 	}
 
 	limitedReader := io.LimitReader(resp.Body, int64(f.maxBodyBytes))
@@ -63,4 +67,24 @@ func (f *Fetcher) Fetch(ctx context.Context, targetURL string) ([]byte, error) {
 	}
 
 	return body, nil
+}
+
+// StatusError represents an unexpected HTTP response status code.
+type StatusError struct {
+	StatusCode int
+}
+
+// Error returns a formatted description of the unexpected HTTP status code.
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("unexpected status code: %d", e.StatusCode)
+}
+
+// Unwrap returns ErrPermanent for non-retryable 4xx status codes.
+func (e *StatusError) Unwrap() error {
+	if e.StatusCode >= 400 && e.StatusCode < 500 &&
+		e.StatusCode != http.StatusRequestTimeout &&
+		e.StatusCode != http.StatusTooManyRequests {
+		return ErrPermanent
+	}
+	return nil
 }

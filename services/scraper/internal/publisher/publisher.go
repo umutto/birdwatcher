@@ -17,7 +17,7 @@ type JetStreamPublisher interface {
 	PublishProto(ctx context.Context, subject string, msg proto.Message) (*jetstream.PubAck, error)
 }
 
-// Publisher dispatches scraped page content and newly discovered URLs to NATS JetStream.
+// Publisher dispatches scraped page content, discovered URLs, and fetch failures to NATS JetStream.
 type Publisher struct {
 	client JetStreamPublisher
 }
@@ -56,6 +56,23 @@ func (p *Publisher) PublishPageScraped(ctx context.Context, jobID, pageURL, titl
 	}
 
 	if _, err := p.client.PublishProto(ctx, nats.SubjectPageScraped, msg); err != nil {
+		return fmt.Errorf("publish proto: %w", err)
+	}
+
+	return nil
+}
+
+// PublishPageFetchFailed emits a PageFetchFailed event when scraping a URL permanently fails or exhausts retries.
+func (p *Publisher) PublishPageFetchFailed(ctx context.Context, jobID, pageURL string, depth, statusCode int32, reason string) error {
+	msg := &birdwatcherv1.PageFetchFailed{
+		Meta:       nats.NewEventMetadata(jobID, nats.SubjectPageFetchFailed, pageURL),
+		Url:        pageURL,
+		Depth:      depth,
+		StatusCode: statusCode,
+		Reason:     reason,
+	}
+
+	if _, err := p.client.PublishProto(ctx, nats.SubjectPageFetchFailed, msg); err != nil {
 		return fmt.Errorf("publish proto: %w", err)
 	}
 

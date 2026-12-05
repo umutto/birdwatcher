@@ -21,26 +21,38 @@ type fetchRecord struct {
 
 // mockPublisher records publishing events in memory for test verification.
 type mockPublisher struct {
-	mu        sync.Mutex
-	fetches   []fetchRecord
-	completed []string
+	mu            sync.Mutex
+	fetchErr      error
+	completeErr   error
+	fetches       []fetchRecord
+	completed     []string
+	completedMsgs map[string]string
 }
 
 func newMockPublisher() *mockPublisher {
-	return &mockPublisher{}
+	return &mockPublisher{
+		completedMsgs: make(map[string]string),
+	}
 }
 
 func (m *mockPublisher) PublishFetch(_ context.Context, jobID, targetURL string, depth int32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.fetchErr != nil {
+		return m.fetchErr
+	}
 	m.fetches = append(m.fetches, fetchRecord{jobID: jobID, url: targetURL, depth: depth})
 	return nil
 }
 
-func (m *mockPublisher) PublishJobCompleted(_ context.Context, jobID, _ string) error {
+func (m *mockPublisher) PublishJobCompleted(_ context.Context, jobID, errMsg string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.completeErr != nil {
+		return m.completeErr
+	}
 	m.completed = append(m.completed, jobID)
+	m.completedMsgs[jobID] = errMsg
 	return nil
 }
 
@@ -196,6 +208,34 @@ func TestEngine_DispatchNext(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("re-enqueues item when publish fetch fails", func(t *testing.T) {
+		t.Parallel()
+		eng, _, publisher := newTestEngine()
+		ctx := context.Background()
+
+		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+
+		publisher.fetchErr = errors.New("nats timeout")
+		dispatched, err := eng.DispatchNext(ctx)
+		if err == nil {
+			t.Fatal("DispatchNext() expected error, got nil")
+		}
+		if dispatched {
+			t.Errorf("DispatchNext() = true, want false")
+		}
+		if got := eng.QueueLen(); got != 1 {
+			t.Errorf("QueueLen() = %d, want 1", got)
+		}
+
+		publisher.fetchErr = nil
+		dispatched, err = eng.DispatchNext(ctx)
+		if err != nil || !dispatched {
+			t.Fatalf("retry DispatchNext() = (%v, %v), want (true, nil)", dispatched, err)
+		}
+	})
 }
 
 func TestEngine_HandleDiscoveredURLs(t *testing.T) {
@@ -217,7 +257,7 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 			"https://example.com/about",
 			"https://otherdomain.com/page",
 		}
-		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com", 0, discovered); err != nil {
+		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, discovered); err != nil {
 			t.Fatalf("HandleDiscoveredURLs() error = %v, want nil", err)
 		}
 
@@ -238,7 +278,7 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 			t.Fatalf("DispatchNext() error = %v, want nil", err)
 		}
 
-		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com", 0, nil); err != nil {
+		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, nil); err != nil {
 			t.Fatalf("HandleDiscoveredURLs() error = %v, want nil", err)
 		}
 
@@ -314,6 +354,189 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 		}
 		if got := eng.QueueLen(); got != 1 {
 			t.Errorf("QueueLen() = %d, want 1", got)
+		}
+	})
+}
+
+func TestEngine_HandlePageFetchFailed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fails job when root page fetch fails", func(t *testing.T) {
+		t.Parallel()
+		eng, visited, publisher := newTestEngine()
+		ctx := context.Background()
+
+		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+		if _, err := eng.DispatchNext(ctx); err != nil {
+			t.Fatalf("DispatchNext() error = %v, want nil", err)
+		}
+
+		if err := eng.HandlePageFetchFailed(ctx, "job-1", "https://example.com/", 0, "unexpected status code: 404"); err != nil {
+			t.Fatalf("HandlePageFetchFailed() error = %v, want nil", err)
+		}
+
+		publisher.mu.Lock()
+		defer publisher.mu.Unlock()
+		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
+			t.Fatalf("publisher.completed = %v, want [job-1]", publisher.completed)
+		}
+		if got := publisher.completedMsgs["job-1"]; got != "unexpected status code: 404" {
+			t.Errorf("errMsg = %q, want %q", got, "unexpected status code: 404")
+		}
+		if count, err := visited.Count(ctx, "job-1"); err != nil || count != 0 {
+			t.Errorf("visited.Count() = (%d, %v), want (0, nil)", count, err)
+		}
+	})
+
+	t.Run("uses fallback reason when root failure reason is empty", func(t *testing.T) {
+		t.Parallel()
+		eng, _, publisher := newTestEngine()
+		ctx := context.Background()
+
+		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+		if _, err := eng.DispatchNext(ctx); err != nil {
+			t.Fatalf("DispatchNext() error = %v, want nil", err)
+		}
+
+		if err := eng.HandlePageFetchFailed(ctx, "job-1", "https://example.com/", 0, ""); err != nil {
+			t.Fatalf("HandlePageFetchFailed() error = %v, want nil", err)
+		}
+
+		publisher.mu.Lock()
+		defer publisher.mu.Unlock()
+		if got := publisher.completedMsgs["job-1"]; got != "root page fetch failed" {
+			t.Errorf("errMsg = %q, want %q", got, "root page fetch failed")
+		}
+	})
+
+	t.Run("completes job normally when child page fetch fails", func(t *testing.T) {
+		t.Parallel()
+		eng, _, publisher := newTestEngine()
+		ctx := context.Background()
+
+		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+		if _, err := eng.DispatchNext(ctx); err != nil {
+			t.Fatalf("first DispatchNext() error = %v, want nil", err)
+		}
+		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, []string{"https://example.com/missing"}); err != nil {
+			t.Fatalf("HandleDiscoveredURLs() error = %v, want nil", err)
+		}
+		if _, err := eng.DispatchNext(ctx); err != nil {
+			t.Fatalf("second DispatchNext() error = %v, want nil", err)
+		}
+
+		if err := eng.HandlePageFetchFailed(ctx, "job-1", "https://example.com/missing", 1, "unexpected status code: 404"); err != nil {
+			t.Fatalf("HandlePageFetchFailed() error = %v, want nil", err)
+		}
+
+		publisher.mu.Lock()
+		defer publisher.mu.Unlock()
+		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
+			t.Fatalf("publisher.completed = %v, want [job-1]", publisher.completed)
+		}
+		if got := publisher.completedMsgs["job-1"]; got != "" {
+			t.Errorf("errMsg = %q, want empty", got)
+		}
+	})
+
+	t.Run("retries job completion cleanly after transient publish error", func(t *testing.T) {
+		t.Parallel()
+		eng, visited, publisher := newTestEngine()
+		ctx := context.Background()
+
+		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+		if _, err := eng.DispatchNext(ctx); err != nil {
+			t.Fatalf("DispatchNext() error = %v, want nil", err)
+		}
+
+		publisher.completeErr = errors.New("nats timeout")
+		if err := eng.HandlePageFetchFailed(ctx, "job-1", "https://example.com/", 0, "unexpected status code: 404"); err == nil {
+			t.Fatal("first HandlePageFetchFailed() expected error, got nil")
+		}
+
+		publisher.completeErr = nil
+		if err := eng.HandlePageFetchFailed(ctx, "job-1", "https://example.com/", 0, "unexpected status code: 404"); err != nil {
+			t.Fatalf("retry HandlePageFetchFailed() error = %v, want nil", err)
+		}
+
+		publisher.mu.Lock()
+		defer publisher.mu.Unlock()
+		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
+			t.Fatalf("publisher.completed = %v, want [job-1]", publisher.completed)
+		}
+		if count, err := visited.Count(ctx, "job-1"); err != nil || count != 0 {
+			t.Errorf("visited.Count() = (%d, %v), want (0, nil)", count, err)
+		}
+	})
+
+	t.Run("returns ErrJobNotFound for unknown job", func(t *testing.T) {
+		t.Parallel()
+		eng, _, _ := newTestEngine()
+
+		err := eng.HandlePageFetchFailed(context.Background(), "missing-job", "https://example.com/", 0, "404")
+		if !errors.Is(err, engine.ErrJobNotFound) {
+			t.Errorf("HandlePageFetchFailed() error = %v, want %v", err, engine.ErrJobNotFound)
+		}
+	})
+
+	t.Run("duplicate deliveries do not prematurely complete job", func(t *testing.T) {
+		t.Parallel()
+		eng, _, publisher := newTestEngine()
+		ctx := context.Background()
+
+		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+		if _, err := eng.DispatchNext(ctx); err != nil {
+			t.Fatalf("root DispatchNext() error = %v, want nil", err)
+		}
+		discovered := []string{"https://example.com/a", "https://example.com/b"}
+		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, discovered); err != nil {
+			t.Fatalf("root HandleDiscoveredURLs() error = %v, want nil", err)
+		}
+
+		// Dispatch both child URLs so queue is empty and both are inflight.
+		for range 2 {
+			if _, err := eng.DispatchNext(ctx); err != nil {
+				t.Fatalf("child DispatchNext() error = %v, want nil", err)
+			}
+		}
+
+		// Finish /a, then deliver duplicate events for /a while /b is still inflight.
+		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/a", 1, nil); err != nil {
+			t.Fatalf("first HandleDiscoveredURLs(/a) error = %v, want nil", err)
+		}
+		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/a", 1, nil); err != nil {
+			t.Fatalf("duplicate HandleDiscoveredURLs(/a) error = %v, want nil", err)
+		}
+		if err := eng.HandlePageFetchFailed(ctx, "job-1", "https://example.com/a", 1, "404"); err != nil {
+			t.Fatalf("duplicate HandlePageFetchFailed(/a) error = %v, want nil", err)
+		}
+
+		publisher.mu.Lock()
+		completedBeforeB := len(publisher.completed)
+		publisher.mu.Unlock()
+		if completedBeforeB != 0 {
+			t.Fatalf("completed before /b finished = %d, want 0", completedBeforeB)
+		}
+
+		// Finishing /b should now complete the job.
+		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/b", 1, nil); err != nil {
+			t.Fatalf("HandleDiscoveredURLs(/b) error = %v, want nil", err)
+		}
+
+		publisher.mu.Lock()
+		defer publisher.mu.Unlock()
+		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
+			t.Errorf("publisher.completed = %v, want [job-1]", publisher.completed)
 		}
 	})
 }

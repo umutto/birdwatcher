@@ -83,6 +83,7 @@ All async events use Protobuf binary encoding on the `BIRDWATCHER` stream (`bird
 | Subject | Message | Producer | Consumer |
 | :--- | :--- | :--- | :--- |
 | `birdwatcher.v1.page.fetch` | `PageFetchRequested` | `frontier` | `scraper` |
+| `birdwatcher.v1.page.failed` | `PageFetchFailed` | `scraper` | `frontier` |
 | `birdwatcher.v1.url.discovered` | `UrlDiscovered` | `scraper` | `frontier` |
 | `birdwatcher.v1.page.scraped` | `PageScraped` | `scraper` | `textparser`, `vision`, `catalog` |
 | `birdwatcher.v1.sighting.text` | `SightingText` | `textparser` | `catalog` |

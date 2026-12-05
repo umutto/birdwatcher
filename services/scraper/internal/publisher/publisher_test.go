@@ -159,3 +159,71 @@ func TestPublisher_PublishPageScraped(t *testing.T) {
 		}
 	})
 }
+
+func TestPublisher_PublishPageFetchFailed(t *testing.T) {
+	t.Parallel()
+
+	const (
+		testURL        = "https://example.com/birds/missing"
+		testDepth      = int32(2)
+		testStatusCode = int32(404)
+		testReason     = "unexpected status code: 404"
+	)
+	testJobID := uuid.New().String()
+
+	t.Run("successfully publishes page fetch failed event", func(t *testing.T) {
+		t.Parallel()
+
+		client := &mockJetStreamPublisher{}
+		pub := publisher.New(client)
+
+		err := pub.PublishPageFetchFailed(context.Background(), testJobID, testURL, testDepth, testStatusCode, testReason)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if client.subject != nats.SubjectPageFetchFailed {
+			t.Errorf("subject = %q, want %q", client.subject, nats.SubjectPageFetchFailed)
+		}
+
+		evt, ok := client.msg.(*birdwatcherv1.PageFetchFailed)
+		if !ok {
+			t.Fatalf("expected *birdwatcherv1.PageFetchFailed, got %T", client.msg)
+		}
+
+		if evt.GetUrl() != testURL {
+			t.Errorf("url = %q, want %q", evt.GetUrl(), testURL)
+		}
+		if evt.GetDepth() != testDepth {
+			t.Errorf("depth = %d, want %d", evt.GetDepth(), testDepth)
+		}
+		if evt.GetStatusCode() != testStatusCode {
+			t.Errorf("status_code = %d, want %d", evt.GetStatusCode(), testStatusCode)
+		}
+		if evt.GetReason() != testReason {
+			t.Errorf("reason = %q, want %q", evt.GetReason(), testReason)
+		}
+		if evt.GetMeta().GetJobId() != testJobID {
+			t.Errorf("job_id = %q, want %q", evt.GetMeta().GetJobId(), testJobID)
+		}
+		if evt.GetMeta().GetEventId() == "" {
+			t.Error("expected non-empty event_id")
+		}
+		if evt.GetMeta().GetTimestamp() == nil {
+			t.Error("expected non-nil timestamp")
+		}
+	})
+
+	t.Run("propagates publish error", func(t *testing.T) {
+		t.Parallel()
+
+		wantErr := errors.New("timeout publishing page fetch failed")
+		client := &mockJetStreamPublisher{err: wantErr}
+		pub := publisher.New(client)
+
+		err := pub.PublishPageFetchFailed(context.Background(), testJobID, testURL, testDepth, testStatusCode, testReason)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("expected error wrapping %v, got %v", wantErr, err)
+		}
+	})
+}

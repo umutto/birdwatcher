@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"slices"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -13,6 +15,7 @@ import (
 
 	birdwatcherv1 "github.com/umutto/birdwatcher/gen/go/birdwatcher/v1"
 	"github.com/umutto/birdwatcher/services/scraper/internal/consumer"
+	"github.com/umutto/birdwatcher/services/scraper/internal/fetcher"
 	"github.com/umutto/birdwatcher/shared/nats"
 )
 
@@ -28,15 +31,19 @@ func (m *mockFetcher) Fetch(_ context.Context, _ string) ([]byte, error) {
 type mockPublisher struct {
 	scrapedErr    error
 	discoveredErr error
+	failedErr     error
 
-	jobID      string
-	pageURL    string
-	title      string
-	bodyText   string
-	imageURLs  []string
-	parentURL  string
-	depth      int32
-	discovered []string
+	jobID            string
+	pageURL          string
+	title            string
+	bodyText         string
+	imageURLs        []string
+	parentURL        string
+	depth            int32
+	discovered       []string
+	failedCalled     bool
+	failedStatusCode int32
+	failedReason     string
 }
 
 func (m *mockPublisher) PublishPageScraped(
@@ -65,20 +72,43 @@ func (m *mockPublisher) PublishURLDiscovered(
 	return m.discoveredErr
 }
 
-type mockMsg struct {
-	jetstream.Msg
-	subject string
-	data    []byte
-	acked   bool
-	naked   bool
-	termed  bool
+func (m *mockPublisher) PublishPageFetchFailed(
+	_ context.Context,
+	jobID, pageURL string,
+	depth, statusCode int32,
+	reason string,
+) error {
+	m.failedCalled = true
+	m.jobID = jobID
+	m.pageURL = pageURL
+	m.depth = depth
+	m.failedStatusCode = statusCode
+	m.failedReason = reason
+	return m.failedErr
 }
 
-func (m *mockMsg) Subject() string { return m.subject }
-func (m *mockMsg) Data() []byte    { return m.data }
-func (m *mockMsg) Ack() error      { m.acked = true; return nil }
-func (m *mockMsg) Nak() error      { m.naked = true; return nil }
-func (m *mockMsg) Term() error     { m.termed = true; return nil }
+type mockMsg struct {
+	jetstream.Msg
+	subject      string
+	data         []byte
+	numDelivered uint64
+	metaErr      error
+	acked        bool
+	naked        bool
+	termed       bool
+}
+
+func (m *mockMsg) Subject() string                  { return m.subject }
+func (m *mockMsg) Data() []byte                     { return m.data }
+func (m *mockMsg) Ack() error                       { m.acked = true; return nil }
+func (m *mockMsg) NakWithDelay(time.Duration) error { m.naked = true; return nil }
+func (m *mockMsg) Term() error                      { m.termed = true; return nil }
+func (m *mockMsg) Metadata() (*jetstream.MsgMetadata, error) {
+	if m.metaErr != nil {
+		return nil, m.metaErr
+	}
+	return &jetstream.MsgMetadata{NumDelivered: m.numDelivered}, nil
+}
 
 func TestConsumer_HandleMessage(t *testing.T) {
 	t.Parallel()
@@ -98,15 +128,20 @@ func TestConsumer_HandleMessage(t *testing.T) {
 	}
 
 	tests := []struct {
-		name          string
-		subject       string
-		data          []byte
-		fetchErr      error
-		scrapedErr    error
-		discoveredErr error
-		wantAck       bool
-		wantNak       bool
-		wantTerm      bool
+		name           string
+		subject        string
+		data           []byte
+		numDelivered   uint64
+		metaErr        error
+		fetchErr       error
+		scrapedErr     error
+		discoveredErr  error
+		failedErr      error
+		wantAck        bool
+		wantNak        bool
+		wantTerm       bool
+		wantFailed     bool
+		wantStatusCode int32
 	}{
 		{
 			name:    "valid message fetches, parses, publishes, and acks",
@@ -133,7 +168,7 @@ func TestConsumer_HandleMessage(t *testing.T) {
 			wantTerm: true,
 		},
 		{
-			name:    "invalid base url terms message",
+			name:    "invalid base url publishes page fetch failed and terms message",
 			subject: nats.SubjectPageFetchRequested,
 			data: func() []byte {
 				b, _ := proto.Marshal(&birdwatcherv1.PageFetchRequested{
@@ -142,14 +177,54 @@ func TestConsumer_HandleMessage(t *testing.T) {
 				})
 				return b
 			}(),
-			wantTerm: true,
+			wantTerm:   true,
+			wantFailed: true,
 		},
 		{
-			name:     "fetcher error naks message",
+			name:         "transient fetcher error naks message",
+			subject:      nats.SubjectPageFetchRequested,
+			data:         validData,
+			numDelivered: 1,
+			fetchErr:     errors.New("connection timeout"),
+			wantNak:      true,
+		},
+		{
+			name:     "transient fetcher error with metadata lookup failure naks message",
 			subject:  nats.SubjectPageFetchRequested,
 			data:     validData,
+			metaErr:  errors.New("invalid reply subject"),
 			fetchErr: errors.New("connection timeout"),
 			wantNak:  true,
+		},
+		{
+			name:           "permanent fetcher status error publishes page fetch failed and terms",
+			subject:        nats.SubjectPageFetchRequested,
+			data:           validData,
+			numDelivered:   1,
+			fetchErr:       &fetcher.StatusError{StatusCode: http.StatusNotFound},
+			wantTerm:       true,
+			wantFailed:     true,
+			wantStatusCode: http.StatusNotFound,
+		},
+		{
+			name:           "transient fetcher error on final delivery publishes page fetch failed and terms",
+			subject:        nats.SubjectPageFetchRequested,
+			data:           validData,
+			numDelivered:   nats.DefaultMaxDeliver,
+			fetchErr:       &fetcher.StatusError{StatusCode: http.StatusServiceUnavailable},
+			wantTerm:       true,
+			wantFailed:     true,
+			wantStatusCode: http.StatusServiceUnavailable,
+		},
+		{
+			name:         "publish page fetch failed error naks message",
+			subject:      nats.SubjectPageFetchRequested,
+			data:         validData,
+			numDelivered: 1,
+			fetchErr:     &fetcher.StatusError{StatusCode: http.StatusNotFound},
+			failedErr:    errors.New("nats timeout"),
+			wantNak:      true,
+			wantFailed:   true,
 		},
 		{
 			name:       "publish page scraped error naks message",
@@ -177,11 +252,15 @@ func TestConsumer_HandleMessage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			fetcher := &mockFetcher{body: validHTML, err: tt.fetchErr}
-			pub := &mockPublisher{scrapedErr: tt.scrapedErr, discoveredErr: tt.discoveredErr}
-			c := consumer.New(slog.New(slog.DiscardHandler), fetcher, pub, nil)
+			f := &mockFetcher{body: validHTML, err: tt.fetchErr}
+			pub := &mockPublisher{
+				scrapedErr:    tt.scrapedErr,
+				discoveredErr: tt.discoveredErr,
+				failedErr:     tt.failedErr,
+			}
+			c := consumer.New(slog.New(slog.DiscardHandler), f, pub, nil)
 
-			msg := &mockMsg{subject: tt.subject, data: tt.data}
+			msg := &mockMsg{subject: tt.subject, data: tt.data, numDelivered: tt.numDelivered, metaErr: tt.metaErr}
 			c.HandleMessage(context.Background(), msg)
 
 			if msg.acked != tt.wantAck {
@@ -192,6 +271,17 @@ func TestConsumer_HandleMessage(t *testing.T) {
 			}
 			if msg.termed != tt.wantTerm {
 				t.Errorf("termed = %v, want %v", msg.termed, tt.wantTerm)
+			}
+			if pub.failedCalled != tt.wantFailed {
+				t.Errorf("failedCalled = %v, want %v", pub.failedCalled, tt.wantFailed)
+			}
+			if tt.wantFailed && tt.failedErr == nil {
+				if pub.failedStatusCode != tt.wantStatusCode {
+					t.Errorf("failedStatusCode = %d, want %d", pub.failedStatusCode, tt.wantStatusCode)
+				}
+				if pub.failedReason == "" {
+					t.Error("expected non-empty failedReason")
+				}
 			}
 
 			if tt.wantAck {
