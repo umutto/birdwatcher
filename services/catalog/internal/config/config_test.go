@@ -28,6 +28,13 @@ func TestConfig_Validate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "negative max_hourly_crawls",
+			mutate: func(c *config.Config) {
+				c.Server.MaxHourlyCrawls = -1
+			},
+			wantErr: true,
+		},
+		{
 			name: "empty frontier addr",
 			mutate: func(c *config.Config) {
 				c.Server.Frontier.Addr = ""
@@ -106,8 +113,9 @@ func TestLoad(t *testing.T) {
 func validConfig() *config.Config {
 	return &config.Config{
 		Server: config.ServerConfig{
-			Port:        8080,
-			AdminAPIKey: "SECRET_KEY",
+			Port:            8080,
+			AdminAPIKey:     "SECRET_KEY",
+			MaxHourlyCrawls: 10,
 			Frontier: config.FrontierConfig{
 				Addr:     "localhost:9090",
 				MaxDepth: 4,

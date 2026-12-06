@@ -29,5 +29,6 @@ func (s *Server) routes() http.Handler {
 	return chain(
 		mux,
 		requestLogger(s.log),
+		maxBodyBytes(defaultMaxBodyBytes),
 	)
 }

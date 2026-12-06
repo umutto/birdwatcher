@@ -11,6 +11,7 @@ import (
 )
 
 type Querier interface {
+	CountRecentCrawls(ctx context.Context) (int64, error)
 	CreateCrawl(ctx context.Context, targetUrl string) (Crawl, error)
 	CreateSighting(ctx context.Context, arg CreateSightingParams) (Sighting, error)
 	DeleteCrawl(ctx context.Context, id uuid.UUID) (int64, error)

@@ -12,6 +12,19 @@ import (
 	"github.com/google/uuid"
 )
 
+const countRecentCrawls = `-- name: CountRecentCrawls :one
+SELECT COUNT(*)
+FROM crawls
+WHERE created_at >= NOW() - INTERVAL '1 hour'
+`
+
+func (q *Queries) CountRecentCrawls(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countRecentCrawls)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createCrawl = `-- name: CreateCrawl :one
 INSERT INTO crawls (target_url)
 VALUES ($1)

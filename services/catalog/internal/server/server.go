@@ -18,6 +18,7 @@ const (
 	defaultShutdownTimeout   = 15 * time.Second
 	defaultReadHeaderTimeout = 5 * time.Second
 	defaultIdleTimeout       = 60 * time.Second
+	defaultMaxBodyBytes      = 4 << 10
 )
 
 // Pinger verifies connectivity to a backing dependency during readiness checks.

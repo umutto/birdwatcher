@@ -3,6 +3,11 @@ INSERT INTO crawls (target_url)
 VALUES (@target_url)
 RETURNING *;
 
+-- name: CountRecentCrawls :one
+SELECT COUNT(*)
+FROM crawls
+WHERE created_at >= NOW() - INTERVAL '1 hour';
+
 -- name: GetCrawlByID :one
 SELECT *
 FROM crawls

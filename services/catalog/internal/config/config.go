@@ -11,9 +11,10 @@ import (
 
 // ServerConfig holds HTTP server configuration options.
 type ServerConfig struct {
-	Port        int32
-	AdminAPIKey string
-	Frontier    FrontierConfig
+	Port            int32
+	AdminAPIKey     string
+	MaxHourlyCrawls int32
+	Frontier        FrontierConfig
 }
 
 // FrontierConfig holds connection settings and default crawl limits for the Frontier service.
@@ -55,6 +56,9 @@ func Load() (*Config, error) {
 
 	adminAPIKey := env.String("ADMIN_API_KEY", "")
 
+	maxHourlyCrawls, err := env.Int32("MAX_HOURLY_CRAWLS", 10)
+	errs = append(errs, err)
+
 	frontierAddr := env.String("FRONTIER_GRPC_ADDR", "localhost:9090")
 
 	frontierMaxDepth, err := env.Int32("FRONTIER_MAX_DEPTH", 4)
@@ -90,8 +94,9 @@ func Load() (*Config, error) {
 	cfg := &Config{
 		Env: env.Current(),
 		Server: ServerConfig{
-			Port:        port,
-			AdminAPIKey: adminAPIKey,
+			Port:            port,
+			AdminAPIKey:     adminAPIKey,
+			MaxHourlyCrawls: maxHourlyCrawls,
 			Frontier: FrontierConfig{
 				Addr:     frontierAddr,
 				MaxDepth: frontierMaxDepth,
@@ -121,6 +126,9 @@ func Load() (*Config, error) {
 func (c *Config) Validate() error {
 	if c.Server.Port <= 0 || c.Server.Port > 65535 {
 		return errors.New("server port must be between 1 and 65535")
+	}
+	if c.Server.MaxHourlyCrawls < 0 {
+		return errors.New("server max_hourly_crawls cannot be negative")
 	}
 	if strings.TrimSpace(c.Server.Frontier.Addr) == "" {
 		return errors.New("frontier grpc address cannot be empty")

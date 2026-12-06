@@ -37,7 +37,15 @@ type mockCrawlsRepo struct {
 	sightings        []repository.ListSightingsByCrawlRow
 	speciesSightings []repository.ListSightingsByCrawlAndSpeciesRow
 	gotPlate         int32
+	recentCount      int64
 	err              error
+}
+
+func (m *mockCrawlsRepo) CountRecentCrawls(_ context.Context) (int64, error) {
+	if m.err != nil {
+		return 0, m.err
+	}
+	return m.recentCount, nil
 }
 
 func (m *mockCrawlsRepo) CreateCrawl(_ context.Context, _ string) (repository.Crawl, error) {
@@ -152,6 +160,31 @@ func TestServer_HandleCreateCrawl(t *testing.T) {
 	t.Run("returns 400 when target url is invalid", func(t *testing.T) {
 		t.Parallel()
 
+		cases := []struct {
+			name      string
+			targetURL string
+		}{
+			{name: "not a url", targetURL: "INVALID"},
+			{name: "unsupported scheme", targetURL: "ftp://example.com/birds"},
+			{name: "missing host", targetURL: "https:///birds"},
+			{name: "embedded credentials", targetURL: "https://user:pass@example.com/birds"},
+			{name: "too long", targetURL: "https://example.com/" + strings.Repeat("a", 2048)},
+			{name: "localhost", targetURL: "http://localhost:8080/livez"},
+			{name: "localhost with trailing dot", targetURL: "http://localhost./livez"},
+			{name: "subdomain of localhost", targetURL: "http://api.localhost/"},
+			{name: "dot local host", targetURL: "http://printer.local/"},
+			{name: "dot internal host", targetURL: "http://metadata.google.internal/"},
+			{name: "single-label docker host", targetURL: "http://nats:8222/varz"},
+			{name: "ipv4 loopback", targetURL: "http://127.0.0.1:8080/"},
+			{name: "ipv4 private rfc1918", targetURL: "http://10.0.0.1/"},
+			{name: "ipv4 link-local metadata", targetURL: "http://169.254.169.254/latest/meta-data/"},
+			{name: "ipv4 cgnat", targetURL: "http://100.64.0.1/"},
+			{name: "ipv4 unspecified", targetURL: "http://0.0.0.0/"},
+			{name: "ipv6 loopback", targetURL: "http://[::1]:8080/"},
+			{name: "ipv6 private", targetURL: "http://[fc00::1]/"},
+			{name: "ipv4-mapped ipv6 loopback", targetURL: "http://[::ffff:127.0.0.1]/"},
+		}
+
 		s := server.New(
 			slog.New(slog.DiscardHandler),
 			config.ServerConfig{Port: 8080},
@@ -160,13 +193,104 @@ func TestServer_HandleCreateCrawl(t *testing.T) {
 			nil,
 		)
 
-		body := strings.NewReader(`{"target_url": "INVALID"}`)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				body := strings.NewReader(`{"target_url": "` + tc.targetURL + `"}`)
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/crawls", body)
+				rec := httptest.NewRecorder()
+
+				s.ServeHTTP(rec, req)
+
+				assertErrorResponse(t, rec, http.StatusBadRequest, "invalid target url")
+			})
+		}
+	})
+
+	t.Run("returns 413 when request body is too large", func(t *testing.T) {
+		t.Parallel()
+
+		s := server.New(
+			slog.New(slog.DiscardHandler),
+			config.ServerConfig{Port: 8080},
+			nil,
+			&mockCrawlsRepo{},
+			nil,
+		)
+
+		oversized := `{"target_url":"https://example.com/` + strings.Repeat("a", 5000) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/crawls", strings.NewReader(oversized))
+		rec := httptest.NewRecorder()
+
+		s.ServeHTTP(rec, req)
+
+		assertErrorResponse(t, rec, http.StatusRequestEntityTooLarge, "request body too large")
+	})
+
+	t.Run("returns 429 when hourly crawl limit is reached", func(t *testing.T) {
+		t.Parallel()
+
+		s := server.New(
+			slog.New(slog.DiscardHandler),
+			config.ServerConfig{Port: 8080, MaxHourlyCrawls: 10},
+			nil,
+			&mockCrawlsRepo{recentCount: 10},
+			nil,
+		)
+
+		body := strings.NewReader(`{"target_url": "https://example.com/birds"}`)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/crawls", body)
 		rec := httptest.NewRecorder()
 
 		s.ServeHTTP(rec, req)
 
-		assertErrorResponse(t, rec, http.StatusBadRequest, "invalid target url")
+		assertErrorResponse(t, rec, http.StatusTooManyRequests, "hourly crawl limit reached, please try again later")
+	})
+
+	t.Run("returns 201 when under hourly crawl limit", func(t *testing.T) {
+		t.Parallel()
+
+		want := mockCrawl
+		s := server.New(
+			slog.New(slog.DiscardHandler),
+			config.ServerConfig{Port: 8080, MaxHourlyCrawls: 10},
+			nil,
+			&mockCrawlsRepo{
+				crawls:      []repository.Crawl{want},
+				recentCount: 9,
+			},
+			&mockFrontierClient{},
+		)
+
+		body := strings.NewReader(`{"target_url": "https://example.com/birds"}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/crawls", body)
+		rec := httptest.NewRecorder()
+
+		s.ServeHTTP(rec, req)
+
+		want.State = repository.CrawlStateRunning
+		assertJSONResponse(t, rec, http.StatusCreated, want)
+	})
+
+	t.Run("returns 500 when counting recent crawls fails", func(t *testing.T) {
+		t.Parallel()
+
+		s := server.New(
+			slog.New(slog.DiscardHandler),
+			config.ServerConfig{Port: 8080, MaxHourlyCrawls: 10},
+			nil,
+			&mockCrawlsRepo{err: errors.New("db error")},
+			nil,
+		)
+
+		body := strings.NewReader(`{"target_url": "https://example.com/birds"}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/crawls", body)
+		rec := httptest.NewRecorder()
+
+		s.ServeHTTP(rec, req)
+
+		assertErrorResponse(t, rec, http.StatusInternalServerError, "internal server error")
 	})
 
 	t.Run("returns 500 when frontier fails", func(t *testing.T) {

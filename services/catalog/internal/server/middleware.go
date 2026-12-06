@@ -91,6 +91,13 @@ func requireAdminKey(key string) Middleware {
 	}
 }
 
+// maxBodyBytes returns a Middleware that caps the size of incoming request bodies.
+func maxBodyBytes(limit int64) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.MaxBytesHandler(next, limit)
+	}
+}
+
 // chain wraps an http.Handler with a sequence of Middlewares executed in slice order.
 func chain(h http.Handler, m ...Middleware) http.Handler {
 	for _, v := range slices.Backward(m) {

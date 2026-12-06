@@ -2,10 +2,10 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -18,6 +18,12 @@ import (
 	"github.com/umutto/birdwatcher/services/catalog/internal/repository"
 )
 
+// maxTargetURLLength caps the length of a crawl target URL accepted by the API.
+const maxTargetURLLength = 2048
+
+// cgnatPrefix is the RFC 6598 shared address space (100.64.0.0/10), not covered by netip.Addr.IsPrivate.
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 // createCrawlRequest defines the expected JSON payload for starting a new crawl job.
 type createCrawlRequest struct {
 	TargetURL string `json:"target_url"`
@@ -26,18 +32,29 @@ type createCrawlRequest struct {
 // handleCreateCrawl validates the target URL, creates a new crawl job, and returns it with HTTP 201.
 func (s *Server) handleCreateCrawl(w http.ResponseWriter, r *http.Request) {
 	var req createCrawlRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	u, err := url.Parse(strings.TrimSpace(req.TargetURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	targetURL, ok := validateTargetURL(req.TargetURL)
+	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid target url")
 		return
 	}
 
-	targetURL := u.String()
+	if s.cfg.MaxHourlyCrawls > 0 {
+		count, err := s.repo.CountRecentCrawls(r.Context())
+		if err != nil {
+			s.log.ErrorContext(r.Context(), "count recent crawls", slog.Any("error", err))
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		if count >= int64(s.cfg.MaxHourlyCrawls) {
+			writeError(w, http.StatusTooManyRequests, "hourly crawl limit reached, please try again later")
+			return
+		}
+	}
+
 	crawl, err := s.repo.CreateCrawl(r.Context(), targetURL)
 	if err != nil {
 		s.log.ErrorContext(
@@ -294,6 +311,47 @@ func (s *Server) listCrawlSightingsByPlate(w http.ResponseWriter, r *http.Reques
 	}
 
 	writeJSON(w, http.StatusOK, sightings)
+}
+
+// validateTargetURL verifies that raw is a safe, public HTTP(S) URL suitable for crawling.
+func validateTargetURL(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > maxTargetURLLength {
+		return "", false
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return "", false
+	}
+
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return "", false
+	}
+
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !isPublicAddr(ip) {
+			return "", false
+		}
+		return u.String(), true
+	}
+
+	if host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		!strings.Contains(host, ".") {
+		return "", false
+	}
+
+	return u.String(), true
+}
+
+// isPublicAddr reports whether ip is a publicly routable unicast address.
+func isPublicAddr(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && ip.Zone() == "" && !ip.IsPrivate() && !cgnatPrefix.Contains(ip)
 }
 
 // isTerminalCrawlState reports whether a crawl has reached a final state.
