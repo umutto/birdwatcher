@@ -39,7 +39,7 @@ cp .env.example .env
 
 ## Development
 
-Run from the repository root:
+Run with live reload from the repository root:
 
 ```bash
 make dev-frontier

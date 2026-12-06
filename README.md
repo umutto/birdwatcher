@@ -152,10 +152,8 @@ make setup-hooks
 Run each service you need in its own terminal from the repository root:
 
 ```bash
-# Catalog API with live reload (http://localhost:8080)
-make dev-catalog
-
-# Go workers
+# Go services with live reload (air)
+make dev-catalog      # Catalog API (http://localhost:8080)
 make dev-frontier     # gRPC server & BFS queue (localhost:9090)
 make dev-scraper      # HTML scraper worker
 make dev-textparser   # Aho-Corasick text matcher worker

@@ -44,6 +44,7 @@ cp .env.example .env
 | :--- | :--- | :--- |
 | `ENV` | `development` | Environment mode (`development`, `production`). |
 | `PORT` | `8080` | HTTP server port. |
+| `MAX_HOURLY_CRAWLS` | `10` | Maximum crawls allowed per rolling hour (`0` disables the limit). |
 | `ADMIN_API_KEY` | *(empty)* | Static Bearer token for admin endpoints. |
 | `FRONTIER_GRPC_ADDR` | `localhost:9090` | Address of the Frontier gRPC server. |
 | `FRONTIER_MAX_DEPTH` | `4` | Default crawl depth limit. |

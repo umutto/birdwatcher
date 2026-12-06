@@ -4,13 +4,14 @@ The **Scraper** service (`services/scraper`) is a stateless, horizontally scalab
 
 ## Responsibilities & Interfaces
 
-- **Page Fetching**: Pulls fetch tasks asynchronously from NATS JetStream and retrieves pages with proper timeouts, user-agent headers, and error handling.
+- **Page Fetching**: Pulls fetch tasks asynchronously from NATS JetStream with a bounded worker pool and retrieves pages with timeouts, user-agent headers, response size limits, and SSRF protection blocking non-public IP addresses.
 - **HTML Extraction**: Parses HTML using `golang.org/x/net/html` to extract page titles, main body text, outgoing links, and image URLs.
 - **Event Consumer**:
   - Consumes `PageFetchRequested` (`birdwatcher.v1.page.fetch`) from `frontier`.
 - **Event Producer**:
   - Emits `UrlDiscovered` (`birdwatcher.v1.url.discovered`) back to `frontier` for URL queueing and deduplication.
   - Emits `PageScraped` (`birdwatcher.v1.page.scraped`) to notify `textparser`, `vision`, and `catalog`.
+  - Emits `PageFetchFailed` (`birdwatcher.v1.page.failed`) to notify `frontier` when a fetch permanently fails or exhausts retries.
 
 ---
 
@@ -27,13 +28,14 @@ cp .env.example .env
 | `ENV` | `development` | Environment mode (`development`, `production`). |
 | `NATS_URL` | `nats://localhost:4222` | NATS JetStream connection URL. |
 | `HTTP_TIMEOUT` | `10s` | Maximum timeout per outbound HTTP page fetch. |
+| `SCRAPE_WORKERS` | `8` | Maximum concurrent page fetches per scraper instance. |
 | `HTTP_MAX_BODY_BYTES` | `5242880` | Maximum response body size in bytes (default 5 MiB). |
 
 ---
 
 ## Development
 
-Run from the repository root:
+Run with live reload from the repository root:
 
 ```bash
 make dev-scraper
