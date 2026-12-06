@@ -1,13 +1,16 @@
 package engine
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // DispatchNext exports the internal dispatchNext method for testing.
-func (e *Engine) DispatchNext(ctx context.Context) (bool, error) {
+func (e *Engine) DispatchNext(ctx context.Context) (dispatched bool, nextDelay time.Duration, err error) {
 	return e.dispatchNext(ctx)
 }
 
-// QueueLen returns the current number of items in the engine's queue for testing.
-func (e *Engine) QueueLen() int {
-	return e.queue.Len()
+// SetInflightTimeout overrides the inflight lease duration for testing.
+func (e *Engine) SetInflightTimeout(d time.Duration) {
+	e.inflightTimeout = d
 }

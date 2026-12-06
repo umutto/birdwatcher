@@ -1,12 +1,15 @@
 package engine_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"io"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/umutto/birdwatcher/services/frontier/internal/config"
 	"github.com/umutto/birdwatcher/services/frontier/internal/engine"
@@ -25,12 +28,14 @@ type mockPublisher struct {
 	fetchErr      error
 	completeErr   error
 	fetches       []fetchRecord
+	fetchedCh     chan fetchRecord
 	completed     []string
 	completedMsgs map[string]string
 }
 
 func newMockPublisher() *mockPublisher {
 	return &mockPublisher{
+		fetchedCh:     make(chan fetchRecord, 16),
 		completedMsgs: make(map[string]string),
 	}
 }
@@ -41,7 +46,12 @@ func (m *mockPublisher) PublishFetch(_ context.Context, jobID, targetURL string,
 	if m.fetchErr != nil {
 		return m.fetchErr
 	}
-	m.fetches = append(m.fetches, fetchRecord{jobID: jobID, url: targetURL, depth: depth})
+	rec := fetchRecord{jobID: jobID, url: targetURL, depth: depth}
+	m.fetches = append(m.fetches, rec)
+	select {
+	case m.fetchedCh <- rec:
+	default:
+	}
 	return nil
 }
 
@@ -56,19 +66,84 @@ func (m *mockPublisher) PublishJobCompleted(_ context.Context, jobID, errMsg str
 	return nil
 }
 
-// mockVisitedStore tracks visited URLs in memory for test verification.
-type mockVisitedStore struct {
+// mockStore implements engine.Store in memory for unit testing.
+type mockStore struct {
 	mu      sync.Mutex
+	jobs    map[string]engine.JobState
+	queues  map[string][]engine.Item
 	visited map[string]map[string]struct{}
 }
 
-func newMockVisitedStore() *mockVisitedStore {
-	return &mockVisitedStore{
+func newMockStore() *mockStore {
+	return &mockStore{
+		jobs:    make(map[string]engine.JobState),
+		queues:  make(map[string][]engine.Item),
 		visited: make(map[string]map[string]struct{}),
 	}
 }
 
-func (m *mockVisitedStore) Add(_ context.Context, jobID, normalizedURL string) (bool, error) {
+func cloneJob(job engine.JobState) engine.JobState {
+	inflight := make(map[string]time.Time, len(job.Inflight))
+	maps.Copy(inflight, job.Inflight)
+	job.Inflight = inflight
+	return job
+}
+
+func (m *mockStore) CreateJob(_ context.Context, job engine.JobState) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.jobs[job.ID]; exists {
+		return engine.ErrJobAlreadyExists
+	}
+	m.jobs[job.ID] = cloneJob(job)
+	return nil
+}
+
+func (m *mockStore) GetJob(_ context.Context, jobID string) (engine.JobState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	job, ok := m.jobs[jobID]
+	if !ok {
+		return engine.JobState{}, engine.ErrJobNotFound
+	}
+	return cloneJob(job), nil
+}
+
+func (m *mockStore) SaveJob(_ context.Context, job engine.JobState) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.jobs[job.ID] = cloneJob(job)
+	return nil
+}
+
+func (m *mockStore) ListJobs(_ context.Context) ([]engine.JobState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	jobs := make([]engine.JobState, 0, len(m.jobs))
+	for _, job := range m.jobs {
+		jobs = append(jobs, cloneJob(job))
+	}
+	slices.SortFunc(jobs, func(a, b engine.JobState) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return jobs, nil
+}
+
+func (m *mockStore) DeleteJob(_ context.Context, jobID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	delete(m.jobs, jobID)
+	delete(m.queues, jobID)
+	delete(m.visited, jobID)
+	return nil
+}
+
+func (m *mockStore) EnqueueNew(_ context.Context, jobID string, items ...engine.Item) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -78,48 +153,79 @@ func (m *mockVisitedStore) Add(_ context.Context, jobID, normalizedURL string) (
 		m.visited[jobID] = urls
 	}
 
-	if _, exists := urls[normalizedURL]; exists {
-		return false, nil
+	for _, item := range items {
+		if _, exists := urls[item.URL]; exists {
+			continue
+		}
+		urls[item.URL] = struct{}{}
+		m.queues[jobID] = append(m.queues[jobID], item)
 	}
-	urls[normalizedURL] = struct{}{}
-	return true, nil
-}
-
-func (m *mockVisitedStore) Has(_ context.Context, jobID, normalizedURL string) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	urls := m.visited[jobID]
-	if urls == nil {
-		return false, nil
-	}
-	_, ok := urls[normalizedURL]
-	return ok, nil
-}
-
-func (m *mockVisitedStore) Count(_ context.Context, jobID string) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return int64(len(m.visited[jobID])), nil
-}
-
-func (m *mockVisitedStore) RemoveJob(_ context.Context, jobID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.visited, jobID)
 	return nil
 }
 
-func newTestEngine() (*engine.Engine, *mockVisitedStore, *mockPublisher) {
-	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	cfg := config.CrawlConfig{
+func (m *mockStore) RequeueItem(_ context.Context, jobID string, item engine.Item) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.queues[jobID] = append([]engine.Item{item}, m.queues[jobID]...)
+	return nil
+}
+
+func (m *mockStore) PopItem(_ context.Context, jobID string) (engine.Item, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	q := m.queues[jobID]
+	if len(q) == 0 {
+		return engine.Item{}, false, nil
+	}
+	item := q[0]
+	m.queues[jobID] = q[1:]
+	return item, true, nil
+}
+
+func (m *mockStore) HasQueued(_ context.Context, jobID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return len(m.queues[jobID]) > 0, nil
+}
+
+func (m *mockStore) hasVisited(jobID, normalizedURL string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	_, ok := m.visited[jobID][normalizedURL]
+	return ok
+}
+
+func (m *mockStore) visitedCount(jobID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return len(m.visited[jobID])
+}
+
+func (m *mockStore) queueLen(jobID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return len(m.queues[jobID])
+}
+
+func newTestEngine() (*engine.Engine, *mockStore, *mockPublisher) {
+	return newTestEngineWithConfig(config.CrawlConfig{
 		HostDelay:          0,
 		MaxInflightPerHost: 2,
-	}
-	visited := newMockVisitedStore()
+	})
+}
+
+func newTestEngineWithConfig(cfg config.CrawlConfig) (*engine.Engine, *mockStore, *mockPublisher) {
+	discardLogger := slog.New(slog.DiscardHandler)
+	store := newMockStore()
 	publisher := newMockPublisher()
-	eng := engine.New(discardLogger, cfg, visited, publisher)
-	return eng, visited, publisher
+	eng := engine.New(discardLogger, cfg, store, publisher)
+	return eng, store, publisher
 }
 
 func TestEngine_StartJob(t *testing.T) {
@@ -127,20 +233,19 @@ func TestEngine_StartJob(t *testing.T) {
 
 	t.Run("enqueues seed url and marks visited", func(t *testing.T) {
 		t.Parallel()
-		eng, visited, _ := newTestEngine()
+		eng, store, _ := newTestEngine()
 		ctx := context.Background()
 
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
 
-		if got := eng.QueueLen(); got != 1 {
-			t.Errorf("QueueLen() = %d, want 1", got)
+		if got := store.queueLen("job-1"); got != 1 {
+			t.Errorf("queueLen(job-1) = %d, want 1", got)
 		}
 
-		has, err := visited.Has(ctx, "job-1", "https://example.com/")
-		if err != nil || !has {
-			t.Errorf("visited.Has() = %v, err = %v, want true, nil", has, err)
+		if !store.hasVisited("job-1", "https://example.com/") {
+			t.Errorf("hasVisited(job-1, root) = false, want true")
 		}
 	})
 
@@ -164,14 +269,14 @@ func TestEngine_DispatchNext(t *testing.T) {
 
 	t.Run("dispatches queued url to publisher", func(t *testing.T) {
 		t.Parallel()
-		eng, _, publisher := newTestEngine()
+		eng, store, publisher := newTestEngine()
 		ctx := context.Background()
 
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
 
-		dispatched, err := eng.DispatchNext(ctx)
+		dispatched, _, err := eng.DispatchNext(ctx)
 		if err != nil {
 			t.Fatalf("DispatchNext() error = %v, want nil", err)
 		}
@@ -179,8 +284,8 @@ func TestEngine_DispatchNext(t *testing.T) {
 			t.Errorf("DispatchNext() = false, want true")
 		}
 
-		if got := eng.QueueLen(); got != 0 {
-			t.Errorf("QueueLen() = %d, want 0", got)
+		if got := store.queueLen("job-1"); got != 0 {
+			t.Errorf("queueLen(job-1) = %d, want 0", got)
 		}
 
 		publisher.mu.Lock()
@@ -199,41 +304,103 @@ func TestEngine_DispatchNext(t *testing.T) {
 		ctx := context.Background()
 
 		for range 2 {
-			dispatched, err := eng.DispatchNext(ctx)
+			dispatched, delay, err := eng.DispatchNext(ctx)
 			if err != nil {
 				t.Fatalf("DispatchNext() error = %v, want nil", err)
 			}
-			if dispatched {
-				t.Errorf("DispatchNext() = true, want false")
+			if dispatched || delay != 0 {
+				t.Errorf("DispatchNext() = (%v, %v), want (false, 0)", dispatched, delay)
 			}
 		}
 	})
 
-	t.Run("re-enqueues item when publish fetch fails", func(t *testing.T) {
+	t.Run("re-enqueues item at front when publish fetch fails", func(t *testing.T) {
 		t.Parallel()
-		eng, _, publisher := newTestEngine()
+		eng, store, publisher := newTestEngineWithConfig(config.CrawlConfig{
+			HostDelay:          0,
+			MaxInflightPerHost: 1,
+		})
 		ctx := context.Background()
 
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
+		if err := store.EnqueueNew(ctx, "job-1", engine.Item{JobID: "job-1", URL: "https://example.com/child", Depth: 1}); err != nil {
+			t.Fatalf("EnqueueNew() error = %v, want nil", err)
+		}
 
 		publisher.fetchErr = errors.New("nats timeout")
-		dispatched, err := eng.DispatchNext(ctx)
+		dispatched, _, err := eng.DispatchNext(ctx)
 		if err == nil {
 			t.Fatal("DispatchNext() expected error, got nil")
 		}
 		if dispatched {
 			t.Errorf("DispatchNext() = true, want false")
 		}
-		if got := eng.QueueLen(); got != 1 {
-			t.Errorf("QueueLen() = %d, want 1", got)
+		if got := store.queueLen("job-1"); got != 2 {
+			t.Errorf("queueLen(job-1) = %d, want 2", got)
+		}
+
+		job, err := store.GetJob(ctx, "job-1")
+		if err != nil {
+			t.Fatalf("GetJob() error = %v, want nil", err)
+		}
+		if job.Dispatched != 0 || len(job.Inflight) != 0 {
+			t.Errorf("job state after rollback = (dispatched=%d, inflight=%d), want (0, 0)", job.Dispatched, len(job.Inflight))
 		}
 
 		publisher.fetchErr = nil
-		dispatched, err = eng.DispatchNext(ctx)
+		dispatched, _, err = eng.DispatchNext(ctx)
 		if err != nil || !dispatched {
 			t.Fatalf("retry DispatchNext() = (%v, %v), want (true, nil)", dispatched, err)
+		}
+
+		publisher.mu.Lock()
+		defer publisher.mu.Unlock()
+		if len(publisher.fetches) != 1 || publisher.fetches[0].url != "https://example.com/" {
+			t.Errorf("retry fetches = %+v, want root url re-dispatched first", publisher.fetches)
+		}
+	})
+
+	t.Run("skips rate-limited host and dispatches ready host", func(t *testing.T) {
+		t.Parallel()
+		eng, store, publisher := newTestEngineWithConfig(config.CrawlConfig{
+			HostDelay:          time.Second,
+			MaxInflightPerHost: 2,
+		})
+		ctx := context.Background()
+
+		if err := eng.StartJob(ctx, "job-1", "https://a.example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob(job-1) error = %v, want nil", err)
+		}
+		if err := store.EnqueueNew(ctx, "job-1", engine.Item{JobID: "job-1", URL: "https://a.example.com/2", Depth: 1}); err != nil {
+			t.Fatalf("EnqueueNew() error = %v, want nil", err)
+		}
+		if err := eng.StartJob(ctx, "job-2", "https://b.example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob(job-2) error = %v, want nil", err)
+		}
+
+		// First dispatch sends job-1; job-1's host enters cooldown.
+		if dispatched, _, err := eng.DispatchNext(ctx); err != nil || !dispatched {
+			t.Fatalf("first DispatchNext() = (%v, %v), want (true, nil)", dispatched, err)
+		}
+		// Second dispatch skips cooling job-1 and dispatches job-2 immediately.
+		if dispatched, _, err := eng.DispatchNext(ctx); err != nil || !dispatched {
+			t.Fatalf("second DispatchNext() = (%v, %v), want (true, nil)", dispatched, err)
+		}
+		// Third dispatch sees job-1 still in cooldown and reports remaining delay.
+		dispatched, delay, err := eng.DispatchNext(ctx)
+		if err != nil {
+			t.Fatalf("third DispatchNext() error = %v, want nil", err)
+		}
+		if dispatched || delay <= 0 {
+			t.Errorf("third DispatchNext() = (%v, %v), want (false, >0)", dispatched, delay)
+		}
+
+		publisher.mu.Lock()
+		defer publisher.mu.Unlock()
+		if len(publisher.fetches) != 2 || publisher.fetches[1].jobID != "job-2" {
+			t.Errorf("fetches = %+v, want job-1 then job-2", publisher.fetches)
 		}
 	})
 }
@@ -243,13 +410,13 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 
 	t.Run("filters external hosts", func(t *testing.T) {
 		t.Parallel()
-		eng, _, _ := newTestEngine()
+		eng, store, _ := newTestEngine()
 		ctx := context.Background()
 
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("DispatchNext() error = %v, want nil", err)
 		}
 
@@ -261,8 +428,8 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 			t.Fatalf("HandleDiscoveredURLs() error = %v, want nil", err)
 		}
 
-		if got := eng.QueueLen(); got != 1 {
-			t.Errorf("QueueLen() = %d, want 1", got)
+		if got := store.queueLen("job-1"); got != 1 {
+			t.Errorf("queueLen(job-1) = %d, want 1", got)
 		}
 	})
 
@@ -274,7 +441,7 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("DispatchNext() error = %v, want nil", err)
 		}
 
@@ -291,7 +458,7 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 
 	t.Run("completes immediately when maxPages reached with leftover queued links", func(t *testing.T) {
 		t.Parallel()
-		eng, visited, publisher := newTestEngine()
+		eng, store, publisher := newTestEngine()
 		ctx := context.Background()
 
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 2); err != nil {
@@ -299,7 +466,7 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 		}
 
 		// Page 1 discovers more links than maxPages allows.
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("first DispatchNext() error = %v, want nil", err)
 		}
 		discovered := []string{"https://example.com/p1", "https://example.com/p2", "https://example.com/p3"}
@@ -308,7 +475,7 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 		}
 
 		// Page 2 hits maxPages; job should complete immediately without draining leftover links.
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("second DispatchNext() error = %v, want nil", err)
 		}
 		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/p1", 1, nil); err != nil {
@@ -320,17 +487,17 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
 			t.Errorf("publisher.completed = %v, want [job-1]", publisher.completed)
 		}
-		if got := eng.QueueLen(); got != 0 {
-			t.Errorf("QueueLen() = %d, want 0", got)
+		if got := store.queueLen("job-1"); got != 0 {
+			t.Errorf("queueLen(job-1) = %d, want 0", got)
 		}
-		if count, err := visited.Count(ctx, "job-1"); err != nil || count != 0 {
-			t.Errorf("visited.Count() = (%d, %v), want (0, nil)", count, err)
+		if count := store.visitedCount("job-1"); count != 0 {
+			t.Errorf("visitedCount(job-1) = %d, want 0", count)
 		}
 	})
 
 	t.Run("completes job independently when another job has queued items", func(t *testing.T) {
 		t.Parallel()
-		eng, _, publisher := newTestEngine()
+		eng, store, publisher := newTestEngine()
 		ctx := context.Background()
 
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 2); err != nil {
@@ -340,7 +507,7 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 			t.Fatalf("StartJob(job-2) error = %v, want nil", err)
 		}
 
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("DispatchNext() error = %v, want nil", err)
 		}
 		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, nil); err != nil {
@@ -352,8 +519,8 @@ func TestEngine_HandleDiscoveredURLs(t *testing.T) {
 		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
 			t.Errorf("publisher.completed = %v, want [job-1]", publisher.completed)
 		}
-		if got := eng.QueueLen(); got != 1 {
-			t.Errorf("QueueLen() = %d, want 1", got)
+		if got := store.queueLen("job-2"); got != 1 {
+			t.Errorf("queueLen(job-2) = %d, want 1", got)
 		}
 	})
 }
@@ -363,13 +530,13 @@ func TestEngine_HandlePageFetchFailed(t *testing.T) {
 
 	t.Run("fails job when root page fetch fails", func(t *testing.T) {
 		t.Parallel()
-		eng, visited, publisher := newTestEngine()
+		eng, store, publisher := newTestEngine()
 		ctx := context.Background()
 
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("DispatchNext() error = %v, want nil", err)
 		}
 
@@ -385,8 +552,8 @@ func TestEngine_HandlePageFetchFailed(t *testing.T) {
 		if got := publisher.completedMsgs["job-1"]; got != "unexpected status code: 404" {
 			t.Errorf("errMsg = %q, want %q", got, "unexpected status code: 404")
 		}
-		if count, err := visited.Count(ctx, "job-1"); err != nil || count != 0 {
-			t.Errorf("visited.Count() = (%d, %v), want (0, nil)", count, err)
+		if count := store.visitedCount("job-1"); count != 0 {
+			t.Errorf("visitedCount(job-1) = %d, want 0", count)
 		}
 	})
 
@@ -398,7 +565,7 @@ func TestEngine_HandlePageFetchFailed(t *testing.T) {
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("DispatchNext() error = %v, want nil", err)
 		}
 
@@ -421,13 +588,13 @@ func TestEngine_HandlePageFetchFailed(t *testing.T) {
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("first DispatchNext() error = %v, want nil", err)
 		}
 		if err := eng.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, []string{"https://example.com/missing"}); err != nil {
 			t.Fatalf("HandleDiscoveredURLs() error = %v, want nil", err)
 		}
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("second DispatchNext() error = %v, want nil", err)
 		}
 
@@ -447,13 +614,13 @@ func TestEngine_HandlePageFetchFailed(t *testing.T) {
 
 	t.Run("retries job completion cleanly after transient publish error", func(t *testing.T) {
 		t.Parallel()
-		eng, visited, publisher := newTestEngine()
+		eng, store, publisher := newTestEngine()
 		ctx := context.Background()
 
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("DispatchNext() error = %v, want nil", err)
 		}
 
@@ -472,8 +639,8 @@ func TestEngine_HandlePageFetchFailed(t *testing.T) {
 		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
 			t.Fatalf("publisher.completed = %v, want [job-1]", publisher.completed)
 		}
-		if count, err := visited.Count(ctx, "job-1"); err != nil || count != 0 {
-			t.Errorf("visited.Count() = (%d, %v), want (0, nil)", count, err)
+		if count := store.visitedCount("job-1"); count != 0 {
+			t.Errorf("visitedCount(job-1) = %d, want 0", count)
 		}
 	})
 
@@ -495,7 +662,7 @@ func TestEngine_HandlePageFetchFailed(t *testing.T) {
 		if err := eng.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
 			t.Fatalf("StartJob() error = %v, want nil", err)
 		}
-		if _, err := eng.DispatchNext(ctx); err != nil {
+		if _, _, err := eng.DispatchNext(ctx); err != nil {
 			t.Fatalf("root DispatchNext() error = %v, want nil", err)
 		}
 		discovered := []string{"https://example.com/a", "https://example.com/b"}
@@ -505,7 +672,7 @@ func TestEngine_HandlePageFetchFailed(t *testing.T) {
 
 		// Dispatch both child URLs so queue is empty and both are inflight.
 		for range 2 {
-			if _, err := eng.DispatchNext(ctx); err != nil {
+			if _, _, err := eng.DispatchNext(ctx); err != nil {
 				t.Fatalf("child DispatchNext() error = %v, want nil", err)
 			}
 		}
@@ -552,6 +719,174 @@ func TestEngine_Run(t *testing.T) {
 
 		err := eng.Run(ctx)
 		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
+		}
+	})
+
+	t.Run("resumes persisted job after restart", func(t *testing.T) {
+		t.Parallel()
+		eng1, store, _ := newTestEngine()
+		if err := eng1.StartJob(context.Background(), "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+
+		// Simulate a fresh Engine instance started against the same persisted store.
+		pub2 := newMockPublisher()
+		eng2 := engine.New(slog.New(slog.DiscardHandler), config.CrawlConfig{MaxInflightPerHost: 2}, store, pub2)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- eng2.Run(ctx)
+		}()
+
+		select {
+		case rec := <-pub2.fetchedCh:
+			if rec.jobID != "job-1" || rec.url != "https://example.com/" {
+				t.Errorf("fetched = %+v, want job-1 root", rec)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for resumed job dispatch")
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
+		}
+	})
+
+	t.Run("wakes on cooldown timer for rate-limited host", func(t *testing.T) {
+		t.Parallel()
+		eng, store, publisher := newTestEngineWithConfig(config.CrawlConfig{
+			HostDelay:          20 * time.Millisecond,
+			MaxInflightPerHost: 2,
+		})
+		if err := eng.StartJob(context.Background(), "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+		if err := store.EnqueueNew(context.Background(), "job-1", engine.Item{JobID: "job-1", URL: "https://example.com/2", Depth: 1}); err != nil {
+			t.Fatalf("EnqueueNew() error = %v, want nil", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- eng.Run(ctx)
+		}()
+
+		for i := range 2 {
+			select {
+			case <-publisher.fetchedCh:
+			case <-time.After(time.Second):
+				t.Fatalf("timed out waiting for fetch %d", i+1)
+			}
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
+		}
+	})
+
+	t.Run("expires timed-out inflight url and completes job", func(t *testing.T) {
+		t.Parallel()
+		eng, store, publisher := newTestEngine()
+		eng.SetInflightTimeout(20 * time.Millisecond)
+
+		if err := eng.StartJob(context.Background(), "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- eng.Run(ctx)
+		}()
+
+		// Wait for root dispatch, then let it time out without calling HandleDiscoveredURLs.
+		select {
+		case <-publisher.fetchedCh:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for root fetch")
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			publisher.mu.Lock()
+			completed := len(publisher.completed)
+			publisher.mu.Unlock()
+			if completed == 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
+		}
+
+		publisher.mu.Lock()
+		defer publisher.mu.Unlock()
+		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
+			t.Errorf("publisher.completed = %v, want [job-1]", publisher.completed)
+		}
+		if count := store.visitedCount("job-1"); count != 0 {
+			t.Errorf("visitedCount(job-1) = %d, want 0", count)
+		}
+	})
+
+	t.Run("restores host inflight limit on restart", func(t *testing.T) {
+		t.Parallel()
+		eng1, store, _ := newTestEngineWithConfig(config.CrawlConfig{
+			HostDelay:          0,
+			MaxInflightPerHost: 1,
+		})
+		ctx := context.Background()
+
+		if err := eng1.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
+			t.Fatalf("StartJob() error = %v, want nil", err)
+		}
+		if err := store.EnqueueNew(ctx, "job-1", engine.Item{JobID: "job-1", URL: "https://example.com/2", Depth: 1}); err != nil {
+			t.Fatalf("EnqueueNew() error = %v, want nil", err)
+		}
+		// Dispatch root so 1 URL is persisted in Inflight (saturating MaxInflightPerHost=1).
+		if dispatched, _, err := eng1.DispatchNext(ctx); err != nil || !dispatched {
+			t.Fatalf("DispatchNext() = (%v, %v), want (true, nil)", dispatched, err)
+		}
+
+		// Start a fresh Engine sharing the store; /2 must stay queued until root finishes.
+		pub2 := newMockPublisher()
+		eng2 := engine.New(slog.New(slog.DiscardHandler), config.CrawlConfig{MaxInflightPerHost: 1}, store, pub2)
+
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			done <- eng2.Run(runCtx)
+		}()
+
+		select {
+		case rec := <-pub2.fetchedCh:
+			t.Fatalf("unexpected dispatch while host at max inflight: %+v", rec)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Releasing the pre-restart inflight URL should immediately dispatch /2.
+		if err := eng2.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, nil); err != nil {
+			t.Fatalf("HandleDiscoveredURLs() error = %v, want nil", err)
+		}
+
+		select {
+		case rec := <-pub2.fetchedCh:
+			if rec.url != "https://example.com/2" {
+				t.Errorf("fetched url = %q, want %q", rec.url, "https://example.com/2")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for /2 dispatch after pre-restart inflight completed")
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
 		}
 	})

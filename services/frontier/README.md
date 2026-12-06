@@ -6,14 +6,14 @@ The **Frontier** service (`services/frontier`) coordinates web crawling traversa
 
 - **gRPC API (`:9090`)**: Implements `FrontierService.StartJob` (defined in `proto/birdwatcher/v1/frontier.proto`) called by the `catalog` service.
 - **Event Producer**: Publishes `PageFetchRequested` (`birdwatcher.v1.page.fetch`) to NATS JetStream for scraper workers to fetch, and `JobCompleted` (`birdwatcher.v1.job.completed`) when a crawl terminates.
-- **Event Consumer**: Listens for `UrlDiscovered` (`birdwatcher.v1.url.discovered`) published by `scraper` to schedule new candidate URLs within crawl depth limits.
+- **Event Consumer**: Listens for `UrlDiscovered` (`birdwatcher.v1.url.discovered`) and `PageFetchFailed` (`birdwatcher.v1.page.failed`) published by `scraper` to schedule new candidate URLs and release in-flight slots.
 
 ---
 
 ## Architecture & Scalability
 
-- **Deduplication**: Backed by Valkey Set (`visited:<jobID>`) for durable, cross-restart state.
-- **Queue & Politeness**: Kept in-memory for zero-latency scheduling while workers scale horizontally via NATS.
+- **State & Deduplication (Valkey)**: Active jobs, per-job URL queues, and visited URL sets are persisted in Valkey for fast deduplication and restart-safe crawls.
+- **Event-Driven Politeness**: Per-host concurrency and rate limits are enforced in memory using an event-driven dispatch loop, while workers scale horizontally via NATS.
 - **Horizontal Scaling Note**: Scaling Frontier itself to multiple nodes would require **domain sharding with consistent hashing** to preserve politeness without distributed lock contention.
 
 ---
@@ -31,7 +31,7 @@ cp .env.example .env
 | `ENV` | `development` | Environment mode (`development`, `production`). |
 | `PORT` | `9090` | gRPC server port. |
 | `NATS_URL` | `nats://localhost:4222` | NATS JetStream connection URL. |
-| `VALKEY_ADDR` | `localhost:6379` | Valkey/Redis instance address for visited URL deduplication. |
+| `VALKEY_ADDR` | `localhost:6379` | Valkey/Redis instance address for durable job state, URL queues, and visited deduplication. |
 | `CRAWL_HOST_DELAY` | `250ms` | Minimum delay between subsequent requests to the same host. |
 | `CRAWL_MAX_INFLIGHT_PER_HOST` | `2` | Maximum concurrent HTTP fetches allowed per host. |
 
@@ -45,8 +45,8 @@ Run from the repository root:
 make dev-frontier
 ```
 
-Run unit and integration tests:
+Run unit tests:
 
 ```bash
-go test ./...
+go test ./services/frontier/...
 ```

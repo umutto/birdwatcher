@@ -65,3 +65,20 @@ func (p *PolitenessLimiter) Release(host string) {
 		h.inflight--
 	}
 }
+
+// Restore seeds the active inflight count for a host from persisted job state on startup.
+func (p *PolitenessLimiter) Restore(host string, inflight int) {
+	if inflight <= 0 {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	h := p.hosts[host]
+	if h == nil {
+		h = &hostState{}
+		p.hosts[host] = h
+	}
+	h.inflight = inflight
+}

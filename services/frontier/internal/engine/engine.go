@@ -20,16 +20,16 @@ var ErrJobAlreadyExists = errors.New("job already exists")
 // ErrJobNotFound indicates that no active crawl job exists for the given ID.
 var ErrJobNotFound = errors.New("job not found")
 
-// defaultDispatchInterval is the polling frequency of the engine's background dispatch loop.
-const defaultDispatchInterval = 25 * time.Millisecond
+const (
+	// defaultRetryDelay is how long Run waits before retrying after a dispatch error.
+	defaultRetryDelay = 250 * time.Millisecond
 
-// VisitedStore manages visited URL deduplication across crawl jobs.
-type VisitedStore interface {
-	Add(ctx context.Context, jobID, normalizedURL string) (bool, error)
-	Has(ctx context.Context, jobID, normalizedURL string) (bool, error)
-	Count(ctx context.Context, jobID string) (int64, error)
-	RemoveJob(ctx context.Context, jobID string) error
-}
+	// defaultInflightTimeout is how long a dispatched URL may remain inflight before expiring.
+	defaultInflightTimeout = 5 * time.Minute
+
+	// defaultCleanupTimeout bounds compensating rollback and cleanup Valkey calls during shutdown.
+	defaultCleanupTimeout = 5 * time.Second
+)
 
 // Publisher publishes crawl task events to the messaging transport.
 type Publisher interface {
@@ -37,38 +37,39 @@ type Publisher interface {
 	PublishJobCompleted(ctx context.Context, jobID, errMsg string) error
 }
 
-// jobState tracks traversal bounds, progress counters, and active tasks for a crawl job.
-type jobState struct {
-	host       string
-	maxDepth   int32
-	maxPages   int32
-	dispatched int32
-	inflight   map[string]struct{}
-}
-
 // Engine coordinates crawl jobs, URL deduplication, and politeness scheduling.
 type Engine struct {
-	log       *slog.Logger
-	cfg       config.CrawlConfig
-	visited   VisitedStore
-	publisher Publisher
+	log             *slog.Logger
+	publisher       Publisher
+	store           Store
+	inflightTimeout time.Duration
 
+	notify  chan struct{}
 	mu      sync.Mutex
-	queue   *Queue
 	limiter *PolitenessLimiter
-	jobs    map[string]*jobState
+}
+
+// claimedItem pairs a popped queue item with its target host for publishing and rollback.
+type claimedItem struct {
+	item Item
+	host string
+}
+
+// expiredJob tracks a job ready to publish completion after its inflight URLs expired.
+type expiredJob struct {
+	id         string
+	dispatched int32
 }
 
 // New creates an initialized crawl Engine.
-func New(log *slog.Logger, cfg config.CrawlConfig, visited VisitedStore, publisher Publisher) *Engine {
+func New(log *slog.Logger, cfg config.CrawlConfig, store Store, publisher Publisher) *Engine {
 	return &Engine{
-		log:       log,
-		cfg:       cfg,
-		visited:   visited,
-		publisher: publisher,
-		queue:     NewQueue(),
-		limiter:   NewPolitenessLimiter(cfg.HostDelay, int(cfg.MaxInflightPerHost)),
-		jobs:      make(map[string]*jobState),
+		log:             log,
+		publisher:       publisher,
+		store:           store,
+		inflightTimeout: defaultInflightTimeout,
+		notify:          make(chan struct{}, 1),
+		limiter:         NewPolitenessLimiter(cfg.HostDelay, int(cfg.MaxInflightPerHost)),
 	}
 }
 
@@ -84,35 +85,27 @@ func (e *Engine) StartJob(ctx context.Context, jobID, rootURL string, maxDepth, 
 		return fmt.Errorf("parse root url %q: %w", normalizedURL, err)
 	}
 
-	e.mu.Lock()
-	if _, ok := e.jobs[jobID]; ok {
-		e.mu.Unlock()
-		return fmt.Errorf("job %q: %w", jobID, ErrJobAlreadyExists)
+	job := JobState{
+		ID:       jobID,
+		Host:     parsed.Host,
+		MaxDepth: maxDepth,
+		MaxPages: maxPages,
+		Inflight: make(map[string]time.Time),
 	}
-	e.jobs[jobID] = &jobState{
-		host:     parsed.Host,
-		maxDepth: maxDepth,
-		maxPages: maxPages,
-		inflight: make(map[string]struct{}),
+	if err := e.store.CreateJob(ctx, job); err != nil {
+		return fmt.Errorf("create job: %w", err)
 	}
-	e.mu.Unlock()
 
-	if _, err := e.visited.Add(ctx, jobID, normalizedURL); err != nil {
-		e.mu.Lock()
-		delete(e.jobs, jobID)
-		e.mu.Unlock()
-		return fmt.Errorf("record visited root url: %w", err)
+	if err := e.store.EnqueueNew(ctx, jobID, Item{JobID: jobID, URL: normalizedURL, Depth: 0}); err != nil {
+		e.cleanupJob(ctx, jobID)
+		return fmt.Errorf("enqueue root item: %w", err)
 	}
-	e.queue.Push(Item{
-		JobID: jobID,
-		URL:   normalizedURL,
-		Depth: 0,
-	})
 
+	e.signal()
 	return nil
 }
 
-// HandleDiscoveredURLs filters discovered links, deduplicates them against VisitedStore,
+// HandleDiscoveredURLs filters discovered links, deduplicates them against Store,
 // pushes new URLs to the queue, and checks for job completion.
 func (e *Engine) HandleDiscoveredURLs(
 	ctx context.Context,
@@ -122,23 +115,29 @@ func (e *Engine) HandleDiscoveredURLs(
 	discoveredURLs []string,
 ) error {
 	e.mu.Lock()
-	job, ok := e.jobs[jobID]
-	if !ok {
+	job, err := e.store.GetJob(ctx, jobID)
+	if err != nil {
 		e.mu.Unlock()
-		return fmt.Errorf("job %q: %w", jobID, ErrJobNotFound)
+		return fmt.Errorf("get job: %w", err)
 	}
 
-	_, active := job.inflight[parentURL]
-	if !active && len(job.inflight) > 0 {
+	if job.Completing {
 		e.mu.Unlock()
 		return nil
 	}
 
-	atLimit := !active || job.dispatched >= job.maxPages || parentDepth+1 > job.maxDepth
-	host := job.host
+	_, active := job.Inflight[parentURL]
+	if !active && len(job.Inflight) > 0 {
+		e.mu.Unlock()
+		return nil
+	}
+
+	atLimit := !active || job.Dispatched >= job.MaxPages || parentDepth+1 > job.MaxDepth
+	host := job.Host
 	e.mu.Unlock()
 
 	if !atLimit {
+		candidates := make([]Item, 0, len(discoveredURLs))
 		for _, raw := range discoveredURLs {
 			valid, err := validateDiscoveredURL(raw, host)
 			if err != nil {
@@ -152,23 +151,20 @@ func (e *Engine) HandleDiscoveredURLs(
 				continue
 			}
 
-			isNew, err := e.visited.Add(ctx, jobID, valid)
-			if err != nil {
-				return fmt.Errorf("record visited url: %w", err)
-			}
-			if !isNew {
-				continue
-			}
+			candidates = append(candidates, Item{JobID: jobID, URL: valid, Depth: parentDepth + 1})
+		}
 
-			e.queue.Push(Item{
-				JobID: jobID,
-				URL:   valid,
-				Depth: parentDepth + 1,
-			})
+		if len(candidates) > 0 {
+			if err := e.store.EnqueueNew(ctx, jobID, candidates...); err != nil {
+				return fmt.Errorf("enqueue new items: %w", err)
+			}
 		}
 	}
 
-	dispatched, done := e.finishInflight(jobID, host, parentURL)
+	dispatched, done, err := e.finishInflight(ctx, jobID, host, parentURL)
+	if err != nil {
+		return fmt.Errorf("finish inflight: %w", err)
+	}
 	if !done {
 		return nil
 	}
@@ -196,18 +192,23 @@ func (e *Engine) HandlePageFetchFailed(
 	reason string,
 ) error {
 	e.mu.Lock()
-	job, ok := e.jobs[jobID]
-	if !ok {
+	job, err := e.store.GetJob(ctx, jobID)
+	if err != nil {
 		e.mu.Unlock()
-		return fmt.Errorf("job %q: %w", jobID, ErrJobNotFound)
+		return fmt.Errorf("get job: %w", err)
 	}
 
-	if _, active := job.inflight[failedURL]; !active && len(job.inflight) > 0 {
+	if job.Completing {
 		e.mu.Unlock()
 		return nil
 	}
 
-	host := job.host
+	if _, active := job.Inflight[failedURL]; !active && len(job.Inflight) > 0 {
+		e.mu.Unlock()
+		return nil
+	}
+
+	host := job.Host
 	e.mu.Unlock()
 
 	e.log.WarnContext(
@@ -219,7 +220,10 @@ func (e *Engine) HandlePageFetchFailed(
 		slog.String("reason", reason),
 	)
 
-	dispatched, done := e.finishInflight(jobID, host, failedURL)
+	dispatched, done, err := e.finishInflight(ctx, jobID, host, failedURL)
+	if err != nil {
+		return fmt.Errorf("finish inflight: %w", err)
+	}
 	if !done {
 		return nil
 	}
@@ -245,20 +249,100 @@ func (e *Engine) HandlePageFetchFailed(
 	return nil
 }
 
-// Run starts the dispatch loop, periodically pumping queued URLs to the fetch publisher until ctx is cancelled.
+// Run dispatches queued crawl URLs on demand using notify signals and politeness timers until ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) error {
-	ticker := time.NewTicker(defaultDispatchInterval)
-	defer ticker.Stop()
+	var (
+		timer   *time.Timer
+		timerCh <-chan time.Time
+	)
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	e.restoreLimiter(ctx)
+	e.signal()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
-			if _, err := e.dispatchNext(ctx); err != nil {
-				e.log.WarnContext(ctx, "dispatch failed", slog.Any("error", err))
+		case <-e.notify:
+		case <-timerCh:
+			timerCh = nil
+		}
+
+		var nextDelay time.Duration
+		if err := e.expireInflight(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			e.log.WarnContext(ctx, "expire inflight failed", slog.Any("error", err))
+			nextDelay = defaultRetryDelay
+		} else {
+			for {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+
+				dispatched, delay, err := e.dispatchNext(ctx)
+				if err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					e.log.WarnContext(ctx, "dispatch failed", slog.Any("error", err))
+					nextDelay = defaultRetryDelay
+					break
+				}
+				if !dispatched {
+					nextDelay = delay
+					break
+				}
 			}
 		}
+
+		if nextDelay > 0 {
+			if timer == nil {
+				timer = time.NewTimer(nextDelay)
+			} else {
+				timer.Reset(nextDelay)
+			}
+			timerCh = timer.C
+		} else if timer != nil {
+			timer.Stop()
+			timerCh = nil
+		}
+	}
+}
+
+// restoreLimiter seeds per-host inflight counts from persisted active jobs on startup.
+func (e *Engine) restoreLimiter(ctx context.Context) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	jobs, err := e.store.ListJobs(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			e.log.WarnContext(ctx, "restore limiter", slog.Any("error", err))
+		}
+		return
+	}
+
+	perHost := make(map[string]int)
+	for _, job := range jobs {
+		perHost[job.Host] += len(job.Inflight)
+	}
+	for host, count := range perHost {
+		e.limiter.Restore(host, count)
+	}
+}
+
+// signal wakes the dispatch loop without blocking if a wakeup is already pending.
+func (e *Engine) signal() {
+	select {
+	case e.notify <- struct{}{}:
+	default:
 	}
 }
 
@@ -280,78 +364,275 @@ func validateDiscoveredURL(rawURL, jobHost string) (string, error) {
 	return normalized, nil
 }
 
-// dispatchNext pops the next URL candidate, checks politeness and budgets, and publishes a fetch task.
-func (e *Engine) dispatchNext(ctx context.Context) (bool, error) {
-	e.mu.Lock()
-	item, ok := e.queue.Pop()
-	if !ok {
-		e.mu.Unlock()
-		return false, nil
+// dispatchNext finds a ready job, claims its next URL candidate, and publishes a fetch task.
+// When no job can dispatch immediately, nextDelay reports the shortest remaining host cooldown.
+func (e *Engine) dispatchNext(ctx context.Context) (dispatched bool, nextDelay time.Duration, err error) {
+	claimed, nextDelay, err := e.claimNext(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	if claimed == nil {
+		return false, nextDelay, nil
 	}
 
-	job, ok := e.jobs[item.JobID]
-	if !ok || job.dispatched >= job.maxPages {
-		e.mu.Unlock()
-		return false, nil
+	if err = e.publisher.PublishFetch(ctx, claimed.item.JobID, claimed.item.URL, claimed.item.Depth); err != nil {
+		e.rollbackDispatch(ctx, claimed.item, claimed.host)
+		return false, 0, fmt.Errorf("publish fetch: %w", err)
 	}
 
-	host := job.host
-	allowed, _ := e.limiter.Acquire(host)
-	if !allowed {
-		e.queue.Push(item)
-		e.mu.Unlock()
-		return false, nil
-	}
-
-	job.dispatched++
-	job.inflight[item.URL] = struct{}{}
-	e.mu.Unlock()
-
-	if err := e.publisher.PublishFetch(ctx, item.JobID, item.URL, item.Depth); err != nil {
-		e.mu.Lock()
-		if j, ok := e.jobs[item.JobID]; ok {
-			j.dispatched--
-			delete(j.inflight, item.URL)
-			e.queue.Push(item)
-		}
-		e.limiter.Release(host)
-		e.mu.Unlock()
-		return false, fmt.Errorf("publish fetch: %w", err)
-	}
-
-	return true, nil
+	return true, 0, nil
 }
 
-// finishInflight removes targetURL from the job's inflight set, releases the host limiter
-// once per active URL, and drains queued items if no work remains.
-func (e *Engine) finishInflight(jobID, host, targetURL string) (int32, bool) {
+// claimNext locks the engine, finds a ready job, pops its next URL, and marks it inflight.
+// If no job can dispatch immediately, claimed is nil and nextDelay reports the shortest remaining host cooldown.
+func (e *Engine) claimNext(ctx context.Context) (claimed *claimedItem, nextDelay time.Duration, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	job, ok := e.jobs[jobID]
-	if !ok {
-		return 0, false
-	}
-	if _, active := job.inflight[targetURL]; active {
-		delete(job.inflight, targetURL)
-		e.limiter.Release(host)
+	jobs, err := e.store.ListJobs(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list jobs: %w", err)
 	}
 
-	isDone := len(job.inflight) == 0 && (job.dispatched >= job.maxPages || !e.queue.HasJob(jobID))
-	if !isDone {
-		return 0, false
+	for _, job := range jobs {
+		if job.Completing {
+			continue
+		}
+
+		for _, startedAt := range job.Inflight {
+			remaining := e.inflightTimeout - time.Since(startedAt)
+			if remaining <= 0 {
+				remaining = time.Millisecond
+			}
+			if nextDelay == 0 || remaining < nextDelay {
+				nextDelay = remaining
+			}
+		}
+
+		if job.Dispatched >= job.MaxPages {
+			continue
+		}
+
+		hasQueued, err := e.store.HasQueued(ctx, job.ID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("check queued: %w", err)
+		}
+		if !hasQueued {
+			continue
+		}
+
+		allowed, remaining := e.limiter.Acquire(job.Host)
+		if !allowed {
+			if remaining > 0 && (nextDelay == 0 || remaining < nextDelay) {
+				nextDelay = remaining
+			}
+			continue
+		}
+
+		popped, ok, err := e.store.PopItem(ctx, job.ID)
+		if err != nil {
+			e.limiter.Release(job.Host)
+			return nil, 0, fmt.Errorf("pop item: %w", err)
+		}
+		if !ok {
+			e.limiter.Release(job.Host)
+			continue
+		}
+
+		job.Dispatched++
+		job.Inflight[popped.URL] = time.Now()
+		if err = e.store.SaveJob(ctx, job); err != nil {
+			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+			defer cancel()
+
+			if requeueErr := e.store.RequeueItem(rollbackCtx, job.ID, popped); requeueErr != nil {
+				e.log.WarnContext(rollbackCtx, "rollback requeue item", slog.String("job_id", job.ID), slog.Any("error", requeueErr))
+			}
+			e.limiter.Release(job.Host)
+			return nil, 0, fmt.Errorf("save job: %w", err)
+		}
+
+		return &claimedItem{item: popped, host: job.Host}, 0, nil
 	}
 
-	e.queue.RemoveByJob(jobID)
-	return job.dispatched, true
+	return nil, nextDelay, nil
 }
 
-// cleanupJob removes persisted visited state and deletes the finished job from memory.
-func (e *Engine) cleanupJob(ctx context.Context, jobID string) {
-	if err := e.visited.RemoveJob(ctx, jobID); err != nil {
-		e.log.WarnContext(ctx, "remove visited urls", slog.String("job_id", jobID), slog.Any("error", err))
-	}
+// rollbackDispatch reverts a claimed item's job counters, re-queues it, and releases its host slot.
+func (e *Engine) rollbackDispatch(ctx context.Context, item Item, host string) {
 	e.mu.Lock()
-	delete(e.jobs, jobID)
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+	defer cancel()
+
+	j, err := e.store.GetJob(rollbackCtx, item.JobID)
+	if err != nil {
+		e.log.WarnContext(rollbackCtx, "rollback get job", slog.String("job_id", item.JobID), slog.Any("error", err))
+		return
+	}
+
+	if _, active := j.Inflight[item.URL]; !active {
+		return
+	}
+
+	j.Dispatched--
+	delete(j.Inflight, item.URL)
+	if saveErr := e.store.SaveJob(rollbackCtx, j); saveErr != nil {
+		e.log.WarnContext(rollbackCtx, "rollback save job", slog.String("job_id", item.JobID), slog.Any("error", saveErr))
+		return
+	}
+	e.limiter.Release(host)
+
+	if requeueErr := e.store.RequeueItem(rollbackCtx, item.JobID, item); requeueErr != nil {
+		e.log.WarnContext(rollbackCtx, "rollback requeue item", slog.String("job_id", item.JobID), slog.Any("error", requeueErr))
+	}
+}
+
+// finishInflight removes targetURL from the job's inflight set, releases the host limiter,
+// and reports whether all work for the job is complete.
+func (e *Engine) finishInflight(ctx context.Context, jobID, host, targetURL string) (dispatched int32, done bool, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	job, err := e.store.GetJob(ctx, jobID)
+	if errors.Is(err, ErrJobNotFound) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("get job: %w", err)
+	}
+	if job.Completing {
+		return 0, false, nil
+	}
+
+	if _, active := job.Inflight[targetURL]; active {
+		delete(job.Inflight, targetURL)
+		if err = e.store.SaveJob(ctx, job); err != nil {
+			return 0, false, fmt.Errorf("save job: %w", err)
+		}
+
+		e.limiter.Release(host)
+		e.signal()
+	}
+
+	if len(job.Inflight) > 0 {
+		return 0, false, nil
+	}
+
+	if job.Dispatched < job.MaxPages {
+		hasQueued, err := e.store.HasQueued(ctx, jobID)
+		if err != nil {
+			return 0, false, fmt.Errorf("check queued: %w", err)
+		}
+		if hasQueued {
+			return 0, false, nil
+		}
+	}
+
+	return job.Dispatched, true, nil
+}
+
+// expireInflight clears timed-out inflight URLs and completes jobs with no remaining work.
+func (e *Engine) expireInflight(ctx context.Context) error {
+	completed, err := e.clearExpiredInflight(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, job := range completed {
+		if err := e.publisher.PublishJobCompleted(ctx, job.id, ""); err != nil {
+			return fmt.Errorf("publish job completed: %w", err)
+		}
+		e.cleanupJob(ctx, job.id)
+		e.log.InfoContext(
+			ctx,
+			"finished crawl job",
+			slog.String("job_id", job.id),
+			slog.String("status", "completed"),
+			slog.Int("pages_dispatched", int(job.dispatched)),
+		)
+	}
+
+	return nil
+}
+
+// clearExpiredInflight inspects active jobs under lock, persists expirations, releases limiter slots,
+// and returns jobs ready to complete.
+func (e *Engine) clearExpiredInflight(ctx context.Context) ([]expiredJob, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	jobs, err := e.store.ListJobs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list jobs: %w", err)
+	}
+
+	var completed []expiredJob
+	for _, job := range jobs {
+		if job.Completing {
+			completed = append(completed, expiredJob{
+				id:         job.ID,
+				dispatched: job.Dispatched,
+			})
+			continue
+		}
+
+		var expired []string
+		for u, startedAt := range job.Inflight {
+			if time.Since(startedAt) >= e.inflightTimeout {
+				expired = append(expired, u)
+			}
+		}
+		if len(expired) == 0 {
+			continue
+		}
+
+		for _, u := range expired {
+			delete(job.Inflight, u)
+			e.log.WarnContext(ctx, "inflight url expired", slog.String("job_id", job.ID), slog.String("url", u))
+		}
+
+		done := len(job.Inflight) == 0 && job.Dispatched >= job.MaxPages
+		if len(job.Inflight) == 0 && !done {
+			hasQueued, err := e.store.HasQueued(ctx, job.ID)
+			if err != nil {
+				return nil, fmt.Errorf("check queued: %w", err)
+			}
+			done = !hasQueued
+		}
+
+		if done {
+			job.Completing = true
+		}
+
+		if err := e.store.SaveJob(ctx, job); err != nil {
+			return nil, fmt.Errorf("save job: %w", err)
+		}
+		for range expired {
+			e.limiter.Release(job.Host)
+		}
+
+		if done {
+			completed = append(completed, expiredJob{
+				id:         job.ID,
+				dispatched: job.Dispatched,
+			})
+		}
+	}
+
+	return completed, nil
+}
+
+// cleanupJob removes all persisted state for a job.
+func (e *Engine) cleanupJob(ctx context.Context, jobID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+	defer cancel()
+
+	if err := e.store.DeleteJob(cleanupCtx, jobID); err != nil {
+		e.log.WarnContext(cleanupCtx, "delete job", slog.String("job_id", jobID), slog.Any("error", err))
+	}
 }
