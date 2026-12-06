@@ -1,0 +1,17 @@
+# Air configuration for Frontier service
+# https://github.com/air-verse/air
+
+env_files = [".env"]
+
+[build]
+  cmd = "go build -o ./tmp/frontier ."
+  entrypoint = ["./tmp/frontier"]
+  include_dir = [".", "../../shared", "../../gen/go"]
+  include_ext = ["go"]
+  exclude_dir = ["tmp"]
+  exclude_regex = ["_test\\.go$"]
+  send_interrupt = true
+  kill_delay = "500ms"
+
+[screen]
+  keep_scroll = true

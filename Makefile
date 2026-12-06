@@ -130,13 +130,13 @@ dev-catalog:
 	cd services/catalog && air
 
 dev-frontier:
-	cd services/frontier && set -a && . ./.env && set +a && go run .
+	cd services/frontier && air
 
 dev-scraper:
-	cd services/scraper && set -a && . ./.env && set +a && go run .
+	cd services/scraper && air
 
 dev-textparser:
-	cd services/textparser && set -a && . ./.env && set +a && go run .
+	cd services/textparser && air
 
 dev-vision:
 	cd services/vision && uv run --env-file .env vision

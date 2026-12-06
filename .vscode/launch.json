@@ -3,17 +3,20 @@
   "compounds": [
     {
       "name": "All Services",
+      "preLaunchTask": "Infra: Up",
       "configurations": [
         "Catalog Service",
         "Frontier Service",
         "Scraper Service",
         "Textparser Service",
-        "Vision Service"
+        "Vision Service",
+        "Web"
       ],
       "stopAll": true
     },
     {
       "name": "All Go Services",
+      "preLaunchTask": "Infra: Up",
       "configurations": [
         "Catalog Service",
         "Frontier Service",
@@ -67,6 +70,14 @@
       "module": "vision",
       "cwd": "${workspaceFolder}/services/vision",
       "envFile": "${workspaceFolder}/services/vision/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Web",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/web/node_modules/vite/bin/vite.js",
+      "cwd": "${workspaceFolder}/web",
       "console": "integratedTerminal"
     }
   ]
