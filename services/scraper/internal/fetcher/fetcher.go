@@ -8,12 +8,23 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
+	"syscall"
+	"time"
 
 	"github.com/umutto/birdwatcher/services/scraper/internal/config"
 )
 
-const userAgent = "Birdwatcher/1.0 (+https://github.com/umutto/birdwatcher)"
+const (
+	userAgent            = "Birdwatcher/1.0 (+https://github.com/umutto/birdwatcher)"
+	defaultDialTimeout   = 30 * time.Second
+	defaultDialKeepAlive = 30 * time.Second
+)
+
+// cgnatPrefix is the RFC 6598 shared address space (100.64.0.0/10), not covered by netip.Addr.IsPrivate.
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 // ErrPermanent indicates a fetch failure that will not succeed on retry.
 var ErrPermanent = errors.New("permanent fetch error")
@@ -24,10 +35,21 @@ type Fetcher struct {
 	maxBodyBytes int32
 }
 
-// New creates an initialized Fetcher with the provided scraper configuration.
+// New creates an initialized Fetcher that rejects connections to non-public IP addresses.
 func New(cfg config.ScrapeConfig) *Fetcher {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{
+		Timeout:   defaultDialTimeout,
+		KeepAlive: defaultDialKeepAlive,
+		Control:   rejectNonPublicAddr,
+	}
+	transport.DialContext = dialer.DialContext
+
 	return &Fetcher{
-		client:       &http.Client{Timeout: cfg.Timeout},
+		client: &http.Client{
+			Timeout:   cfg.Timeout,
+			Transport: transport,
+		},
 		maxBodyBytes: cfg.MaxBodyBytes,
 	}
 }
@@ -87,4 +109,23 @@ func (e *StatusError) Unwrap() error {
 		return ErrPermanent
 	}
 	return nil
+}
+
+// rejectNonPublicAddr blocks TCP dials to non-public IP addresses after DNS resolution
+// and before the socket connects, preventing SSRF via private IPs, redirects, or DNS rebinding.
+func rejectNonPublicAddr(_, address string, _ syscall.RawConn) error {
+	addrPort, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("parse dial address %q: %w: %w", address, ErrPermanent, err)
+	}
+	if !isPublicAddr(addrPort.Addr()) {
+		return fmt.Errorf("blocked non-public address %s: %w", addrPort.Addr(), ErrPermanent)
+	}
+	return nil
+}
+
+// isPublicAddr reports whether ip is a publicly routable unicast address.
+func isPublicAddr(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && ip.Zone() == "" && !ip.IsPrivate() && !cgnatPrefix.Contains(ip)
 }
