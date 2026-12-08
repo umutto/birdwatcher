@@ -11,7 +11,11 @@ import (
 )
 
 func TestNew(t *testing.T) {
+	t.Parallel()
+
 	t.Run("invalid connection string", func(t *testing.T) {
+		t.Parallel()
+
 		cfg := validConfig()
 		cfg.URL = "://invalid_url"
 
@@ -25,6 +29,8 @@ func TestNew(t *testing.T) {
 	})
 
 	t.Run("unreachable host", func(t *testing.T) {
+		t.Parallel()
+
 		cfg := validConfig()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()

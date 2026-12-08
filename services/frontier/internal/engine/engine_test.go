@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/umutto/birdwatcher/services/frontier/internal/config"
@@ -725,169 +726,189 @@ func TestEngine_Run(t *testing.T) {
 
 	t.Run("resumes persisted job after restart", func(t *testing.T) {
 		t.Parallel()
-		eng1, store, _ := newTestEngine()
-		if err := eng1.StartJob(context.Background(), "job-1", "https://example.com", 2, 10); err != nil {
-			t.Fatalf("StartJob() error = %v, want nil", err)
-		}
-
-		// Simulate a fresh Engine instance started against the same persisted store.
-		pub2 := newMockPublisher()
-		eng2 := engine.New(slog.New(slog.DiscardHandler), config.CrawlConfig{MaxInflightPerHost: 2}, store, pub2)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() {
-			done <- eng2.Run(ctx)
-		}()
-
-		select {
-		case rec := <-pub2.fetchedCh:
-			if rec.jobID != "job-1" || rec.url != "https://example.com/" {
-				t.Errorf("fetched = %+v, want job-1 root", rec)
+		synctest.Test(t, func(t *testing.T) {
+			eng1, store, _ := newTestEngine()
+			if err := eng1.StartJob(t.Context(), "job-1", "https://example.com", 2, 10); err != nil {
+				t.Fatalf("StartJob() error = %v, want nil", err)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for resumed job dispatch")
-		}
 
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
-		}
+			// Simulate a fresh Engine instance started against the same persisted store.
+			pub2 := newMockPublisher()
+			eng2 := engine.New(slog.New(slog.DiscardHandler), config.CrawlConfig{MaxInflightPerHost: 2}, store, pub2)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- eng2.Run(ctx)
+			}()
+
+			synctest.Wait()
+			select {
+			case rec := <-pub2.fetchedCh:
+				if rec.jobID != "job-1" || rec.url != "https://example.com/" {
+					t.Errorf("fetched = %+v, want job-1 root", rec)
+				}
+			default:
+				t.Fatal("expected resumed job to be dispatched")
+			}
+
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("Run() error = %v, want %v", err, context.Canceled)
+			}
+		})
 	})
 
 	t.Run("wakes on cooldown timer for rate-limited host", func(t *testing.T) {
 		t.Parallel()
-		eng, store, publisher := newTestEngineWithConfig(config.CrawlConfig{
-			HostDelay:          20 * time.Millisecond,
-			MaxInflightPerHost: 2,
-		})
-		if err := eng.StartJob(context.Background(), "job-1", "https://example.com", 2, 10); err != nil {
-			t.Fatalf("StartJob() error = %v, want nil", err)
-		}
-		if err := store.EnqueueNew(context.Background(), "job-1", engine.Item{JobID: "job-1", URL: "https://example.com/2", Depth: 1}); err != nil {
-			t.Fatalf("EnqueueNew() error = %v, want nil", err)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			const hostDelay = 250 * time.Millisecond
+			eng, store, publisher := newTestEngineWithConfig(config.CrawlConfig{
+				HostDelay:          hostDelay,
+				MaxInflightPerHost: 2,
+			})
+			if err := eng.StartJob(t.Context(), "job-1", "https://example.com", 2, 10); err != nil {
+				t.Fatalf("StartJob() error = %v, want nil", err)
+			}
+			if err := store.EnqueueNew(t.Context(), "job-1", engine.Item{JobID: "job-1", URL: "https://example.com/2", Depth: 1}); err != nil {
+				t.Fatalf("EnqueueNew() error = %v, want nil", err)
+			}
 
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() {
-			done <- eng.Run(ctx)
-		}()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- eng.Run(ctx)
+			}()
 
-		for i := range 2 {
+			synctest.Wait()
 			select {
 			case <-publisher.fetchedCh:
-			case <-time.After(time.Second):
-				t.Fatalf("timed out waiting for fetch %d", i+1)
+			default:
+				t.Fatal("expected first fetch to be dispatched immediately")
 			}
-		}
+			select {
+			case rec := <-publisher.fetchedCh:
+				t.Fatalf("unexpected second fetch before cooldown elapsed: %+v", rec)
+			default:
+			}
 
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
-		}
+			synctest.Sleep(hostDelay)
+			select {
+			case <-publisher.fetchedCh:
+			default:
+				t.Fatal("expected second fetch after cooldown timer elapsed")
+			}
+
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("Run() error = %v, want %v", err, context.Canceled)
+			}
+		})
 	})
 
 	t.Run("expires timed-out inflight url and completes job", func(t *testing.T) {
 		t.Parallel()
-		eng, store, publisher := newTestEngine()
-		eng.SetInflightTimeout(20 * time.Millisecond)
+		synctest.Test(t, func(t *testing.T) {
+			const inflightTimeout = time.Minute
+			eng, store, publisher := newTestEngine()
+			eng.SetInflightTimeout(inflightTimeout)
 
-		if err := eng.StartJob(context.Background(), "job-1", "https://example.com", 2, 10); err != nil {
-			t.Fatalf("StartJob() error = %v, want nil", err)
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() {
-			done <- eng.Run(ctx)
-		}()
-
-		// Wait for root dispatch, then let it time out without calling HandleDiscoveredURLs.
-		select {
-		case <-publisher.fetchedCh:
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for root fetch")
-		}
-
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) {
-			publisher.mu.Lock()
-			completed := len(publisher.completed)
-			publisher.mu.Unlock()
-			if completed == 1 {
-				break
+			if err := eng.StartJob(t.Context(), "job-1", "https://example.com", 2, 10); err != nil {
+				t.Fatalf("StartJob() error = %v, want nil", err)
 			}
-			time.Sleep(10 * time.Millisecond)
-		}
 
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
-		}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- eng.Run(ctx)
+			}()
 
-		publisher.mu.Lock()
-		defer publisher.mu.Unlock()
-		if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
-			t.Errorf("publisher.completed = %v, want [job-1]", publisher.completed)
-		}
-		if count := store.visitedCount("job-1"); count != 0 {
-			t.Errorf("visitedCount(job-1) = %d, want 0", count)
-		}
+			// Wait for root dispatch, then advance past the inflight timeout without calling HandleDiscoveredURLs.
+			synctest.Wait()
+			select {
+			case <-publisher.fetchedCh:
+			default:
+				t.Fatal("expected root fetch to be dispatched")
+			}
+
+			synctest.Sleep(inflightTimeout)
+
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("Run() error = %v, want %v", err, context.Canceled)
+			}
+
+			publisher.mu.Lock()
+			defer publisher.mu.Unlock()
+			if len(publisher.completed) != 1 || publisher.completed[0] != "job-1" {
+				t.Errorf("publisher.completed = %v, want [job-1]", publisher.completed)
+			}
+			if count := store.visitedCount("job-1"); count != 0 {
+				t.Errorf("visitedCount(job-1) = %d, want 0", count)
+			}
+		})
 	})
 
 	t.Run("restores host inflight limit on restart", func(t *testing.T) {
 		t.Parallel()
-		eng1, store, _ := newTestEngineWithConfig(config.CrawlConfig{
-			HostDelay:          0,
-			MaxInflightPerHost: 1,
-		})
-		ctx := context.Background()
+		synctest.Test(t, func(t *testing.T) {
+			eng1, store, _ := newTestEngineWithConfig(config.CrawlConfig{
+				HostDelay:          0,
+				MaxInflightPerHost: 1,
+			})
+			ctx := t.Context()
 
-		if err := eng1.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
-			t.Fatalf("StartJob() error = %v, want nil", err)
-		}
-		if err := store.EnqueueNew(ctx, "job-1", engine.Item{JobID: "job-1", URL: "https://example.com/2", Depth: 1}); err != nil {
-			t.Fatalf("EnqueueNew() error = %v, want nil", err)
-		}
-		// Dispatch root so 1 URL is persisted in Inflight (saturating MaxInflightPerHost=1).
-		if dispatched, _, err := eng1.DispatchNext(ctx); err != nil || !dispatched {
-			t.Fatalf("DispatchNext() = (%v, %v), want (true, nil)", dispatched, err)
-		}
-
-		// Start a fresh Engine sharing the store; /2 must stay queued until root finishes.
-		pub2 := newMockPublisher()
-		eng2 := engine.New(slog.New(slog.DiscardHandler), config.CrawlConfig{MaxInflightPerHost: 1}, store, pub2)
-
-		runCtx, cancel := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() {
-			done <- eng2.Run(runCtx)
-		}()
-
-		select {
-		case rec := <-pub2.fetchedCh:
-			t.Fatalf("unexpected dispatch while host at max inflight: %+v", rec)
-		case <-time.After(30 * time.Millisecond):
-		}
-
-		// Releasing the pre-restart inflight URL should immediately dispatch /2.
-		if err := eng2.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, nil); err != nil {
-			t.Fatalf("HandleDiscoveredURLs() error = %v, want nil", err)
-		}
-
-		select {
-		case rec := <-pub2.fetchedCh:
-			if rec.url != "https://example.com/2" {
-				t.Errorf("fetched url = %q, want %q", rec.url, "https://example.com/2")
+			if err := eng1.StartJob(ctx, "job-1", "https://example.com", 2, 10); err != nil {
+				t.Fatalf("StartJob() error = %v, want nil", err)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for /2 dispatch after pre-restart inflight completed")
-		}
+			if err := store.EnqueueNew(ctx, "job-1", engine.Item{JobID: "job-1", URL: "https://example.com/2", Depth: 1}); err != nil {
+				t.Fatalf("EnqueueNew() error = %v, want nil", err)
+			}
+			// Dispatch root so 1 URL is persisted in Inflight (saturating MaxInflightPerHost=1).
+			if dispatched, _, err := eng1.DispatchNext(ctx); err != nil || !dispatched {
+				t.Fatalf("DispatchNext() = (%v, %v), want (true, nil)", dispatched, err)
+			}
 
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Errorf("Run() error = %v, want %v", err, context.Canceled)
-		}
+			// Start a fresh Engine sharing the store; /2 must stay queued until root finishes.
+			pub2 := newMockPublisher()
+			eng2 := engine.New(slog.New(slog.DiscardHandler), config.CrawlConfig{MaxInflightPerHost: 1}, store, pub2)
+
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- eng2.Run(runCtx)
+			}()
+
+			synctest.Wait()
+			select {
+			case rec := <-pub2.fetchedCh:
+				t.Fatalf("unexpected dispatch while host at max inflight: %+v", rec)
+			default:
+			}
+
+			// Releasing the pre-restart inflight URL should immediately dispatch /2.
+			if err := eng2.HandleDiscoveredURLs(ctx, "job-1", "https://example.com/", 0, nil); err != nil {
+				t.Fatalf("HandleDiscoveredURLs() error = %v, want nil", err)
+			}
+
+			synctest.Wait()
+			select {
+			case rec := <-pub2.fetchedCh:
+				if rec.url != "https://example.com/2" {
+					t.Errorf("fetched url = %q, want %q", rec.url, "https://example.com/2")
+				}
+			default:
+				t.Fatal("expected /2 to be dispatched after pre-restart inflight completed")
+			}
+
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("Run() error = %v, want %v", err, context.Canceled)
+			}
+		})
 	})
 }

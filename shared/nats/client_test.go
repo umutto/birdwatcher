@@ -3,6 +3,7 @@ package nats_test
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -45,12 +46,21 @@ func TestConnect(t *testing.T) {
 	t.Run("fails on unreachable address", func(t *testing.T) {
 		t.Parallel()
 
-		cfg := bwnats.Config{
-			URL:     "nats://127.0.0.1:59999",
-			Timeout: 5 * time.Millisecond,
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen ephemeral port: %v", err)
+		}
+		addr := ln.Addr().String()
+		if err := ln.Close(); err != nil {
+			t.Fatalf("close ephemeral listener: %v", err)
 		}
 
-		client, err := bwnats.Connect(context.Background(), cfg, nil)
+		cfg := bwnats.Config{
+			URL:     "nats://" + addr,
+			Timeout: time.Second,
+		}
+
+		client, err := bwnats.Connect(t.Context(), cfg, nil)
 
 		if client != nil {
 			t.Errorf("expected nil client on failed dial, got %+v", client)

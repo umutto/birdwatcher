@@ -12,6 +12,8 @@ import (
 )
 
 func TestParseLevel(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name    string
 		input   string
@@ -27,6 +29,8 @@ func TestParseLevel(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
 			lvl, err := logger.ParseLevel(tt.input)
 
 			if (err != nil) != tt.wantErr {
@@ -42,7 +46,11 @@ func TestParseLevel(t *testing.T) {
 }
 
 func TestNew(t *testing.T) {
+	t.Parallel()
+
 	t.Run("environment format", func(t *testing.T) {
+		t.Parallel()
+
 		tests := []struct {
 			name         string
 			env          env.Environment
@@ -54,6 +62,8 @@ func TestNew(t *testing.T) {
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
 				out := &bytes.Buffer{}
 				log := logger.New(logger.Config{Env: tt.env, Output: out})
 
@@ -68,6 +78,8 @@ func TestNew(t *testing.T) {
 	})
 
 	t.Run("level filtering", func(t *testing.T) {
+		t.Parallel()
+
 		out := &bytes.Buffer{}
 		log := logger.New(logger.Config{Env: env.DevEnv, Level: slog.LevelWarn, Output: out})
 
@@ -80,7 +92,11 @@ func TestNew(t *testing.T) {
 }
 
 func TestContextHandler(t *testing.T) {
+	t.Parallel()
+
 	t.Run("with job_id", func(t *testing.T) {
+		t.Parallel()
+
 		out := &bytes.Buffer{}
 		log := logger.New(logger.Config{Env: env.DevEnv, Output: out})
 		ctx := logger.WithJobID(context.Background(), "test-job-123")
@@ -95,6 +111,8 @@ func TestContextHandler(t *testing.T) {
 	})
 
 	t.Run("without job_id", func(t *testing.T) {
+		t.Parallel()
+
 		out := &bytes.Buffer{}
 		log := logger.New(logger.Config{Env: env.DevEnv, Output: out})
 
@@ -107,6 +125,8 @@ func TestContextHandler(t *testing.T) {
 	})
 
 	t.Run("preserves context with child logger", func(t *testing.T) {
+		t.Parallel()
+
 		out := &bytes.Buffer{}
 		log := logger.New(logger.Config{Env: env.DevEnv, Output: out})
 		child := log.With(slog.String("component", "crawler"))

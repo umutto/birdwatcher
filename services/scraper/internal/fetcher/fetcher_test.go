@@ -175,10 +175,8 @@ func TestFetcher_Fetch(t *testing.T) {
 	t.Run("respects context cancellation", func(t *testing.T) {
 		t.Parallel()
 
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			time.Sleep(100 * time.Millisecond)
-			w.Header().Set("Content-Type", "text/html")
-			w.WriteHeader(http.StatusOK)
+		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
 		}))
 		defer server.Close()
 
@@ -188,12 +186,12 @@ func TestFetcher_Fetch(t *testing.T) {
 		})
 		f.SetDialControl(nil)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel() // Cancel immediately
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
 
 		_, err := f.Fetch(ctx, server.URL)
-		if err == nil {
-			t.Fatal("Fetch() expected context error, got nil")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Fetch() error = %v, want wrapping %v", err, context.Canceled)
 		}
 	})
 

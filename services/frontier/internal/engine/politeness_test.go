@@ -3,13 +3,18 @@ package engine_test
 import (
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/umutto/birdwatcher/services/frontier/internal/engine"
 )
 
 func TestPoliteness(t *testing.T) {
+	t.Parallel()
+
 	t.Run("allows initial acquire for new host", func(t *testing.T) {
+		t.Parallel()
+
 		p := engine.NewPolitenessLimiter(100*time.Millisecond, 2)
 
 		ok, wait := p.Acquire("example.com")
@@ -19,31 +24,37 @@ func TestPoliteness(t *testing.T) {
 	})
 
 	t.Run("enforces delay between requests", func(t *testing.T) {
-		delay := 5 * time.Millisecond
-		p := engine.NewPolitenessLimiter(delay, 2)
+		t.Parallel()
 
-		ok, _ := p.Acquire("example.com")
-		if !ok {
-			t.Fatal("first Acquire() failed; want true")
-		}
+		synctest.Test(t, func(t *testing.T) {
+			const delay = 100 * time.Millisecond
+			p := engine.NewPolitenessLimiter(delay, 2)
 
-		ok, wait := p.Acquire("example.com")
-		if ok {
-			t.Fatal("second Acquire() succeeded immediately; want false")
-		}
-		if wait <= 0 || wait > delay {
-			t.Fatalf("wait duration = %v; want > 0 and <= %v", wait, delay)
-		}
+			ok, _ := p.Acquire("example.com")
+			if !ok {
+				t.Fatal("first Acquire() failed; want true")
+			}
 
-		time.Sleep(wait)
+			ok, wait := p.Acquire("example.com")
+			if ok {
+				t.Fatal("second Acquire() succeeded immediately; want false")
+			}
+			if wait != delay {
+				t.Fatalf("wait duration = %v; want %v", wait, delay)
+			}
 
-		ok, _ = p.Acquire("example.com")
-		if !ok {
-			t.Fatal("Acquire() after delay cooldown failed; want true")
-		}
+			synctest.Sleep(wait)
+
+			ok, _ = p.Acquire("example.com")
+			if !ok {
+				t.Fatal("Acquire() after delay cooldown failed; want true")
+			}
+		})
 	})
 
 	t.Run("enforces max inflight limit and allows acquire after release", func(t *testing.T) {
+		t.Parallel()
+
 		p := engine.NewPolitenessLimiter(0, 2)
 
 		if ok, _ := p.Acquire("example.com"); !ok {
@@ -67,6 +78,8 @@ func TestPoliteness(t *testing.T) {
 	})
 
 	t.Run("isolates rate limits between different hosts", func(t *testing.T) {
+		t.Parallel()
+
 		p := engine.NewPolitenessLimiter(100*time.Millisecond, 1)
 
 		if ok, _ := p.Acquire("a.com"); !ok {
@@ -80,11 +93,15 @@ func TestPoliteness(t *testing.T) {
 	})
 
 	t.Run("release on unknown host is a safe no-op", func(t *testing.T) {
+		t.Parallel()
+
 		p := engine.NewPolitenessLimiter(100*time.Millisecond, 2)
 		p.Release("unknown.com")
 	})
 
 	t.Run("handles concurrent acquires and releases safely", func(t *testing.T) {
+		t.Parallel()
+
 		p := engine.NewPolitenessLimiter(1*time.Millisecond, 2)
 		const numWorkers = 50
 
