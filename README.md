@@ -163,13 +163,16 @@ make dev-vision
 
 # Vue 3 frontend (http://localhost:5173 — run `cd web && pnpm install` once first)
 make dev-web
+
+# Interactive CLI client
+make cli
 ```
 
 ---
 
 ## API & Documentation
 
-- **Catalog HTTP REST API**: Full endpoint documentation and health probes are documented in [`services/catalog/README.md`](services/catalog/README.md).
+- **Catalog HTTP REST API & CLI**: Full endpoint documentation, health probes, and CLI usage/install instructions are documented in [`services/catalog/README.md`](services/catalog/README.md).
 - **Event & gRPC Schemas**: Protobuf contracts for async NATS JetStream events and gRPC service definitions are located in [`proto/birdwatcher/v1`](proto/birdwatcher/v1).
 
 ---
@@ -203,7 +206,7 @@ make dev-web
 - [ ] **Observability**: OpenTelemetry traces, metrics, and correlated logs (`shared/telemetry`), local Grafana LGTM dashboard (`grafana/otel-lgtm`), and NATS JetStream monitoring (`prometheus-nats-exporter` + `nats-nui` Protobuf message inspector)
 - [ ] **Cloud Hosting**: Terraform / OpenTofu zero-cost infrastructure (`deploy/`)
 - [ ] **Caching Layer**: Response caching for scraper and URL frontier
-- [ ] **CLI Client**: Cross-platform terminal client (`services/catalog/cmd/cli`) for creating, listing, and deleting crawls
+- [x] **CLI Client**: Cross-platform terminal client (`services/catalog/cmd/cli`) for creating, listing, and deleting crawls
 
 ---
 

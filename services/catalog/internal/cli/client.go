@@ -60,6 +60,11 @@ func NewClient(baseURL, adminAPIKey, version string) (*Client, error) {
 	}, nil
 }
 
+// HasAdminKey reports whether the client was configured with an admin API key.
+func (c *Client) HasAdminKey() bool {
+	return c.adminAPIKey != ""
+}
+
 // ListCrawls fetches a paginated slice of crawls with sighting summaries.
 func (c *Client) ListCrawls(ctx context.Context, limit, offset int) ([]Crawl, error) {
 	if limit <= 0 {

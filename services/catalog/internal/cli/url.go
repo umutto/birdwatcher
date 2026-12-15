@@ -35,6 +35,17 @@ func NormalizeURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
+// CrawlWebURL returns the web dashboard URL for a crawl job, or an empty string if either input is blank.
+func CrawlWebURL(baseURL, id string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	id = strings.TrimSpace(id)
+	if base == "" || id == "" {
+		return ""
+	}
+
+	return base + "/crawls/" + url.PathEscape(id)
+}
+
 // normalizeTargetURL trims, defaults scheme-less inputs to https, and validates a crawl target URL.
 func normalizeTargetURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)

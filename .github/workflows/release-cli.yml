@@ -1,0 +1,50 @@
+name: Release CLI
+
+on:
+  push:
+    tags:
+      - 'cli-v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish CLI Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Release URL
+        id: check-url
+        env:
+          BIRDWATCHER_URL: ${{ vars.BIRDWATCHER_URL }}
+        run: |
+          if [ -n "$BIRDWATCHER_URL" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice ::BIRDWATCHER_URL repository variable is unset. Skipping CLI release until the live endpoint is configured."
+          fi
+
+      - name: Checkout Code
+        if: steps.check-url.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        if: steps.check-url.outputs.ready == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.work'
+          cache: true
+
+      - name: Run GoReleaser
+        if: steps.check-url.outputs.ready == 'true'
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BIRDWATCHER_URL: ${{ vars.BIRDWATCHER_URL }}

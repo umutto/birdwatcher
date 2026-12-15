@@ -1,9 +1,13 @@
-.PHONY: env proto sqlc migrate migrate-reset seed lint lint-proto lint-go lint-python lint-sql lint-web format format-go format-sql format-python format-web test test-go test-python verify setup-hooks media up down dev-catalog dev-frontier dev-scraper dev-textparser dev-vision dev-web tools
+.PHONY: env proto sqlc migrate migrate-reset seed lint lint-proto lint-go lint-python lint-sql lint-web format format-go format-sql format-python format-web test test-go test-python verify setup-hooks media up down dev-catalog dev-frontier dev-scraper dev-textparser dev-vision dev-web cli build-cli tools
 
 MEDIA_TAG := media-v2
 MEDIA_ARCHIVE := birdwatcher-$(MEDIA_TAG).tar.gz
 MEDIA_URL := https://github.com/umutto/birdwatcher/releases/download/$(MEDIA_TAG)/$(MEDIA_ARCHIVE)
 MEDIA_SHA256 := c5ab5e21ffb6ae1dbca42bbc46692f4e15702a7c8b114e6a235015b67f7129b2
+
+CLI_VERSION ?= dev
+CLI_URL ?= http://localhost:5173
+CLI_OUT ?= dist/birdwatcher
 
 GO_MODULES := \
 	./services/catalog/... \
@@ -143,3 +147,12 @@ dev-vision:
 
 dev-web:
 	cd web && pnpm dev
+
+cli:
+	go run ./services/catalog/cmd/cli $(ARGS)
+
+build-cli:
+	mkdir -p $(dir $(CLI_OUT))
+	CGO_ENABLED=0 go build -trimpath \
+		-ldflags "-s -w -X main.version=$(CLI_VERSION) -X main.defaultURL=$(CLI_URL)" \
+		-o $(CLI_OUT) ./services/catalog/cmd/cli

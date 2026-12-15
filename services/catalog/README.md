@@ -59,6 +59,41 @@ cp .env.example .env
 
 ---
 
+## CLI (`birdwatcher`)
+
+`services/catalog/cmd/cli` provides a standalone terminal client (interactive Bubble Tea UI + scriptable subcommands) for creating, listing, and deleting crawls.
+
+### Usage
+
+| Command | Description |
+| :--- | :--- |
+| `birdwatcher` | Launch the interactive paged TUI (requires a TTY). |
+| `birdwatcher ls [--limit N] [--offset N]` | List crawls as a plain table with full UUIDs. |
+| `birdwatcher new <url>` | Start a new crawl and print its web dashboard URL. |
+| `birdwatcher rm <id>` | Delete a finished crawl by full UUID (requires admin token). |
+| `birdwatcher token set [--stdin]` | Save an admin token for the active catalog URL (`0600` credentials file). |
+| `birdwatcher token clear` | Remove the saved admin token for the active catalog URL. |
+
+Global flags must appear **before** the subcommand:
+
+- `--url <url>` (overrides `BIRDWATCHER_URL`, default baked at build time; local dev defaults to `http://localhost:5173` via Vite's `/api` proxy — pass `--url http://localhost:8080` if running `catalog` without `web`)
+- `--version`, `-h` / `--help`
+
+Environment overrides: `ADMIN_API_KEY` takes precedence over the saved token in `os.UserConfigDir()/birdwatcher/credentials.json` (keyed per base URL), and `NO_COLOR` disables ANSI colors.
+
+### Local Run, Build & Prebuilt Binaries
+
+From the repository root:
+
+```bash
+make cli              # Run interactive UI against local defaults
+make build-cli        # Build static binary at ./dist/birdwatcher
+```
+
+Prebuilt binaries for Linux, macOS, and Windows (`amd64`/`arm64`) are attached to `cli-v*` releases on [GitHub Releases](https://github.com/umutto/birdwatcher/releases) — download your platform's archive, extract `birdwatcher`, and place it on your `PATH`.
+
+---
+
 ## Development
 
 Run with live reload from the repository root:

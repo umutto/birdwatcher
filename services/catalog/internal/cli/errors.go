@@ -8,13 +8,14 @@ import (
 	"strings"
 )
 
-// Sentinel errors mapped from common catalog API HTTP status codes.
+// Sentinel errors returned by the catalog API client and CLI.
 var (
-	ErrBadRequest   = errors.New("bad request")
-	ErrUnauthorized = errors.New("unauthorized")
-	ErrNotFound     = errors.New("not found")
-	ErrConflict     = errors.New("conflict")
-	ErrRateLimited  = errors.New("rate limited")
+	ErrBadRequest        = errors.New("bad request")
+	ErrUnauthorized      = errors.New("unauthorized")
+	ErrNotFound          = errors.New("not found")
+	ErrConflict          = errors.New("conflict")
+	ErrRateLimited       = errors.New("rate limited")
+	ErrMissingAdminToken = errors.New("admin token missing or invalid — run 'birdwatcher token set' or set ADMIN_API_KEY")
 )
 
 // APIError represents a non-2xx HTTP error response from the catalog API.
