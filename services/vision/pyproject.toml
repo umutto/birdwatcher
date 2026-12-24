@@ -1,13 +1,22 @@
 [project]
 name = "vision"
 version = "0.1.0"
-description = "Add your description here"
+description = "Computer vision bird detection and species classification worker for birdwatcher"
 readme = "README.md"
-authors = [
-    { name = "Umut Karakulak", email = "hi@umu.to" }
-]
+authors = [{ name = "Umut Karakulak", email = "hi@umu.to" }]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+  "birder",
+  "birdwatcher-proto",
+  "httpx",
+  "nats-py",
+  "pillow",
+  "pydantic-settings>=2.16.4",
+  "torch",
+  "torchvision",
+  "transformers",
+  "valkey",
+]
 
 [project.scripts]
 vision = "vision.main:main"
@@ -19,5 +28,28 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    "pytest-asyncio",
     "ruff>=0.16.9",
+    "ty>=1.5.0",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+birdwatcher-proto = { path = "../../gen/python", editable = true }
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "ASYNC"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
