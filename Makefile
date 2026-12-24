@@ -56,6 +56,7 @@ lint-go:
 
 lint-python:
 	cd services/vision && uv run ruff check .
+	cd services/vision && uv run ty check
 
 lint-sql:
 	cd services/catalog && sqlc compile

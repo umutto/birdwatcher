@@ -3,6 +3,7 @@
     "bufbuild.vscode-buf",
     "golang.go",
     "charliermarsh.ruff",
+    "astral-sh.ty",
     "ms-python.debugpy",
     "Vue.volar",
     "bradlc.vscode-tailwindcss",

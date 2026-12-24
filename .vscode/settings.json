@@ -137,8 +137,12 @@
     "services/*/.venv"
   ],
   "python.terminal.activateEnvironment": false,
+  "python.languageServer": "None",
   "ruff.path": [
     "${workspaceFolder}/services/vision/.venv/bin/ruff"
+  ],
+  "ty.path": [
+    "${workspaceFolder}/services/vision/.venv/bin/ty"
   ],
   "explorer.fileNesting.enabled": true,
   "explorer.fileNesting.patterns": {

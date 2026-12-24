@@ -70,6 +70,7 @@ fi
 if [ -d "services/vision" ] && command -v uv >/dev/null 2>&1 && has_changed '^services/vision/'; then
     run_check "python format" in_dir services/vision uv run ruff format --check .
     run_check "python lint" in_dir services/vision uv run ruff check .
+    run_check "python typecheck" in_dir services/vision uv run ty check
 fi
 
 echo "✅ Verification passed."

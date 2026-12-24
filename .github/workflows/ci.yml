@@ -207,11 +207,12 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Lint & Format Check (Ruff)
+      - name: Lint, Format & Type Check (Ruff & ty)
         run: |
           cd services/vision
           uv run --frozen ruff check .
           uv run --frozen ruff format --check .
+          uv run --frozen ty check
 
       - name: Run Unit Tests (Pytest)
         run: |
