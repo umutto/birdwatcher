@@ -26,6 +26,14 @@ __pycache__/
 .env
 *.local
 
+# Terraform / OpenTofu & Cloudflare Wrangler
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.wrangler/
+
 # Node / Vite / Frontend Build Artifacts
 dist/
 dist-ssr/

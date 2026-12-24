@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: Build binary
-FROM golang:1.27-alpine AS builder
+# Stage 1: Build binaries (cross-compiled natively on the build host)
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 
 WORKDIR /workspace
 
@@ -22,12 +25,22 @@ RUN go work init \
     ./shared/nats \
     ./shared/telemetry
 
-# Build the statically linked binary
-RUN CGO_ENABLED=0 GOOS=linux go build \
+# Build the statically linked catalog, seed, and goose binaries for the target arch
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \
     -ldflags="-w -s" \
     -o /bin/catalog \
-    ./services/catalog/cmd/catalog
+    ./services/catalog/cmd/catalog \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+    -trimpath \
+    -ldflags="-w -s" \
+    -o /bin/seed \
+    ./services/catalog/cmd/seed \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go install \
+    -tags "no_clickhouse no_libsql no_mssql no_mysql no_sqlite3 no_vertica no_ydb" \
+    -ldflags="-w -s" \
+    github.com/pressly/goose/v3/cmd/goose@latest \
+    && find "$(go env GOPATH)/bin" -name goose -type f -exec cp {} /bin/goose \;
 
 # Stage 2: Minimal runtime image
 FROM alpine:3.20 AS runner
@@ -40,6 +53,9 @@ RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
 COPY --from=builder /bin/catalog /usr/local/bin/catalog
+COPY --from=builder /bin/seed /usr/local/bin/seed
+COPY --from=builder /bin/goose /usr/local/bin/goose
+COPY --from=builder /workspace/services/catalog/migrations /app/migrations
 
 USER appuser
 

@@ -180,8 +180,8 @@ make cli
 ## CI/CD & Deployment
 
 - **Continuous Integration (`.github/workflows/ci.yml`)**: Path-filtered GitHub Actions verify Protobuf schemas (`buf`), SQL generation (`sqlc`, `sqruff`), Go race-enabled tests and linters (`golangci-lint`), Python suites (`ruff`, `pytest`), and frontend builds.
-- **Container Registry**: Pushes to `main` build multi-stage Docker images published to GitHub Container Registry (`ghcr.io/umutto/birdwatcher/<service>`).
-- **Cloud Infrastructure (`deploy/`)**: Zero-cost hosting architecture using Terraform/OpenTofu targeting Google Cloud Run, Neon (serverless PostgreSQL), GCP Compute Engine `e2-micro` (NATS JetStream), and Cloudflare (DNS and CDN).
+- **Container Registry**: Pushes to `main` build multi-arch (`amd64`/`arm64`) Docker images published to GitHub Container Registry (`ghcr.io/umutto/birdwatcher/<service>`).
+- **Cloud Infrastructure & Auto-Deploy ([`deploy/`](deploy/README.md))**: Cloudflare (Workers Static Assets, R2 media storage, and Tunnel managed via Terraform / OpenTofu), production Docker Compose for any Linux host, and automated GitHub Actions deploys (Cloudflare Workers + Tailscale SSH).
 
 ---
 
@@ -204,7 +204,7 @@ make cli
 ### Stretch Goals & Extensions
 
 - [ ] **Observability**: OpenTelemetry traces, metrics, and correlated logs (`shared/telemetry`), local Grafana LGTM dashboard (`grafana/otel-lgtm`), and NATS JetStream monitoring (`prometheus-nats-exporter` + `nats-nui` Protobuf message inspector)
-- [ ] **Cloud Hosting**: Terraform / OpenTofu zero-cost infrastructure (`deploy/`)
+- [x] **Cloud Hosting**: Cloudflare (Terraform / OpenTofu, R2, Workers, Tunnel), production Docker Compose, and GitHub Actions auto-deploy (`deploy/`)
 - [ ] **Caching Layer**: Response caching for scraper and URL frontier
 - [x] **CLI Client**: Cross-platform terminal client (`services/catalog/cmd/cli`) for creating, listing, and deleting crawls
 

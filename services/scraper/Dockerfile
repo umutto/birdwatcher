@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: Build binary
-FROM golang:1.27-alpine AS builder
+# Stage 1: Build binary (cross-compiled natively on the build host)
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 
 WORKDIR /workspace
 
@@ -23,7 +26,7 @@ RUN go work init \
     ./shared/telemetry
 
 # Build the statically linked binary
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \
     -ldflags="-w -s" \
     -o /bin/scraper \

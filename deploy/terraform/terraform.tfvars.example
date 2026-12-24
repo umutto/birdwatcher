@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars and fill in your Cloudflare IDs:
+#   cp terraform.tfvars.example terraform.tfvars
+
+cloudflare_account_id = "your-cloudflare-account-id"
+cloudflare_zone_id    = "your-cloudflare-zone-id"
+domain                = "your domain"
+
+# Optional overrides (defaults shown):
+# site_subdomain       = "birdwatcher"
+# media_subdomain      = "media.birdwatcher"
+# api_origin_subdomain = "api-origin.birdwatcher"
+# r2_bucket_name       = "birdwatcher-media"
+# r2_location          = "apac"

@@ -1,0 +1,78 @@
+name: Deploy Web
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'deploy/web/**'
+      - '.github/workflows/deploy-web.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-web
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Build & Deploy Frontend (Cloudflare Workers)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Cloudflare Configuration
+        id: check-config
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SITE_URL: ${{ vars.BIRDWATCHER_URL }}
+          MEDIA_URL: ${{ vars.BIRDWATCHER_MEDIA_URL }}
+          API_ORIGIN: ${{ vars.BIRDWATCHER_API_ORIGIN }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ] && [ -n "$SITE_URL" ] && [ -n "$MEDIA_URL" ] && [ -n "$API_ORIGIN" ]; then
+            SITE_HOST="${SITE_URL#https://}"
+            SITE_HOST="${SITE_HOST#http://}"
+            SITE_HOST="${SITE_HOST%%/*}"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "site_host=$SITE_HOST" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice ::Cloudflare secrets/variables not configured yet. Skipping web deploy."
+          fi
+
+      - name: Checkout Code
+        if: steps.check-config.outputs.ready == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: steps.check-config.outputs.ready == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: 'web/package.json'
+
+      - name: Setup Node
+        if: steps.check-config.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: 'web/.node-version'
+          cache: 'pnpm'
+          cache-dependency-path: 'web/pnpm-lock.yaml'
+
+      - name: Install & Build Web
+        if: steps.check-config.outputs.ready == 'true'
+        env:
+          VITE_SITE_URL: ${{ vars.BIRDWATCHER_URL }}
+          VITE_MEDIA_BASE_URL: ${{ vars.BIRDWATCHER_MEDIA_URL }}
+        run: |
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Deploy to Cloudflare Workers
+        if: steps.check-config.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --config deploy/web/wrangler.jsonc --domain ${{ steps.check-config.outputs.site_host }} --var API_ORIGIN:${{ vars.BIRDWATCHER_API_ORIGIN }}

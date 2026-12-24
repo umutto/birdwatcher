@@ -1,0 +1,162 @@
+# Production Docker Compose — runs on any Linux host (amd64 or arm64).
+# Create a .env file in the same folder with POSTGRES_PASSWORD, ADMIN_API_KEY,
+# and CLOUDFLARE_TUNNEL_TOKEN, then run:
+#   docker compose -f docker-compose.prod.yml up -d
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-birdwatcher}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-birdwatcher}
+      PGDATA: /var/lib/postgresql/18/docker
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-birdwatcher} -d ${POSTGRES_DB:-birdwatcher}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:9-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--appendonly", "yes"]
+    volumes:
+      - valkey_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  nats:
+    image: nats:2-alpine
+    restart: unless-stopped
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+
+  db-init:
+    image: ${IMAGE_REGISTRY:-ghcr.io/umutto/birdwatcher}/catalog:${IMAGE_TAG:-latest}
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["goose -dir /app/migrations postgres \"$$DATABASE_URL\" up && seed"]
+    environment:
+      ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-birdwatcher}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-birdwatcher}?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontier:
+    image: ${IMAGE_REGISTRY:-ghcr.io/umutto/birdwatcher}/frontier:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      ENV: production
+      PORT: "9090"
+      NATS_URL: nats://nats:4222
+      VALKEY_ADDR: valkey:6379
+      CRAWL_HOST_DELAY: ${CRAWL_HOST_DELAY:-250ms}
+      CRAWL_MAX_INFLIGHT_PER_HOST: ${CRAWL_MAX_INFLIGHT_PER_HOST:-2}
+    depends_on:
+      nats:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+
+  catalog:
+    image: ${IMAGE_REGISTRY:-ghcr.io/umutto/birdwatcher}/catalog:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      ENV: production
+      PORT: "8080"
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?set ADMIN_API_KEY in .env}
+      MAX_HOURLY_CRAWLS: ${MAX_HOURLY_CRAWLS:-10}
+      FRONTIER_GRPC_ADDR: frontier:9090
+      FRONTIER_MAX_DEPTH: ${FRONTIER_MAX_DEPTH:-4}
+      FRONTIER_MAX_PAGES: ${FRONTIER_MAX_PAGES:-200}
+      NATS_URL: nats://nats:4222
+      DATABASE_URL: postgres://${POSTGRES_USER:-birdwatcher}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-birdwatcher}?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+      frontier:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  scraper:
+    image: ${IMAGE_REGISTRY:-ghcr.io/umutto/birdwatcher}/scraper:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      ENV: production
+      NATS_URL: nats://nats:4222
+      HTTP_TIMEOUT: ${HTTP_TIMEOUT:-10s}
+      SCRAPE_WORKERS: ${SCRAPE_WORKERS:-8}
+      HTTP_MAX_BODY_BYTES: ${HTTP_MAX_BODY_BYTES:-5242880}
+    depends_on:
+      nats:
+        condition: service_healthy
+
+  textparser:
+    image: ${IMAGE_REGISTRY:-ghcr.io/umutto/birdwatcher}/textparser:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      ENV: production
+      NATS_URL: nats://nats:4222
+      CATALOG_URL: http://catalog:8080
+      CATALOG_TIMEOUT: ${CATALOG_TIMEOUT:-10s}
+    depends_on:
+      nats:
+        condition: service_healthy
+      catalog:
+        condition: service_healthy
+
+  # Uncomment once services/vision is implemented:
+  # vision:
+  #   image: ${IMAGE_REGISTRY:-ghcr.io/umutto/birdwatcher}/vision:${IMAGE_TAG:-latest}
+  #   restart: unless-stopped
+  #   environment:
+  #     ENV: production
+  #     NATS_URL: nats://nats:4222
+  #     CATALOG_URL: http://catalog:8080
+  #     VALKEY_ADDR: valkey:6379
+  #   depends_on:
+  #     nats:
+  #       condition: service_healthy
+  #     valkey:
+  #       condition: service_healthy
+  #     catalog:
+  #       condition: service_healthy
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    depends_on:
+      catalog:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  valkey_data:
+  nats_data:
